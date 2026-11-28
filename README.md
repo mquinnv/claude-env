@@ -1115,7 +1115,7 @@ launch it in. See [`.claudemux.yml.example`](.claudemux.yml.example) for the ful
 
 ```yaml
 color: blue          # tmux status-bar / iTerm2 tab color
-name: my-project      # passed to `claude -n`
+name: my-project      # titlebar and lobby label (Claude's session name is the tmux name)
 emoji: 🧵             # this project's badge (optional)
 description: Terminal multiplexer for a fleet of Claude sessions  # one line, shown on the web page (optional)
 worktree: true        # opt this project in/out of the auto-worktree marker (optional)

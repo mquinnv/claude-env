@@ -964,6 +964,19 @@ account_env_prefix() {
   fi
 }
 
+# The claude command line: <bin> --permission-mode auto[ --resume <id>]
+# -n <session name>[ "/color X"]. --resume takes a value, so it comes before -n
+# and the prompt argument; the "/color X" prompt must stay the last positional.
+# Args: bin, resume id (may be empty), session name, color (may be empty).
+claude_base_cmd() {
+  local cmd
+  cmd="$(printf '%q' "$1") --permission-mode auto"
+  [ -n "$2" ] && cmd+=" --resume $2"
+  cmd+=" -n $(printf '%q' "$3")"
+  [ -n "$4" ] && cmd+=" $(printf '%q' "/color $4")"
+  printf '%s' "$cmd"
+}
+
 create_session() {
   local work_dir="$1"
   local session_name clone_suffix=""
@@ -1023,9 +1036,11 @@ create_session() {
     claudemux-head account sync-mcp "$ACCOUNT" >&2 || true
   fi
 
-  # Project metadata (.claudemux.yml: color + name), passed to claude at launch:
-  # name via -n, color as a "/color X" prompt argument. No post-startup
-  # send-keys — typing into the pane during boot used to collide with it.
+  # Project metadata (.claudemux.yml), passed to claude at launch: color as a
+  # "/color X" prompt argument. Claude's own name (-n) is the tmux session name,
+  # so SendMessage reaches it under the same name before and after a restore;
+  # the project `name:` labels the titlebar only. No post-startup send-keys —
+  # typing into the pane during boot used to collide with it.
   local proj_color proj_name claude_cmd claude_bin worktree_env
   proj_color="$(project_field "$work_dir" color)"
   proj_name="$(project_field "$work_dir" name)"
@@ -1045,14 +1060,7 @@ create_session() {
   # exists only inside the shell, and bash's `command -v` cannot see a fish
   # function — leaving the name unresolved is what lets that keep working.
   claude_bin="$(command -v claude || true)"
-  claude_cmd="$(printf '%q' "${claude_bin:-claude}") --permission-mode auto"
-  # Before -n and the "/color X" prompt argument: --resume takes a value, and
-  # the prompt must stay the last positional.
-  if [ -n "$RESUME_ID" ]; then
-    claude_cmd+=" --resume $RESUME_ID"
-  fi
-  [ -n "$proj_name" ] && claude_cmd+=" -n $(printf '%q' "$proj_name")"
-  [ -n "$proj_color" ] && claude_cmd+=" $(printf '%q' "/color $proj_color")"
+  claude_cmd="$(claude_base_cmd "${claude_bin:-claude}" "$RESUME_ID" "$session_name" "$proj_color")"
   # A marked session creates its worktree on its FIRST RESPONSE, not at launch:
   # `claudemux-head hook worktree` sees this variable, sees a cwd that is not yet a
   # worktree, and asks the model to call EnterWorktree with a name derived from

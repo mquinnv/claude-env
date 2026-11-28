@@ -10,7 +10,7 @@
 # One of: red blue green yellow purple orange pink cyan — or a #hex value.
 color: blue
 
-# Passed to `claude -n`, naming the session in Claude Code.
+# Titlebar and lobby label. Claude's session name is the tmux session name.
 name: my-project
 
 # This project's badge: leads the tmux window name, sits in the status pane's

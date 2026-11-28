@@ -127,6 +127,9 @@ func TestLauncherDeclaresRestoreOptions(t *testing.T) {
 			t.Errorf("create_session does not use %s", want)
 		}
 	}
+	if !strings.Contains(body, `"$RESUME_ID" "$session_name"`) {
+		t.Error("create_session does not pass the tmux session name to claude_base_cmd")
+	}
 	if cb, ok := shellFuncBody(s, "claude_base_cmd"); !ok || !strings.Contains(cb, `--resume $2`) {
 		t.Error("claude_base_cmd does not pass --resume")
 	}

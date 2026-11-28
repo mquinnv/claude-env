@@ -150,6 +150,12 @@ func TestProjectAccountForIgnoresUnconfigured(t *testing.T) {
 		if got := projectAccountFor(cfg, dir, &buf); got != "" {
 			t.Errorf("%s: got %q, want \"\"", name, got)
 		}
+		if name == "implicit" {
+			if buf.Len() != 0 {
+				t.Errorf("implicit: want no warning, got %q", buf.String())
+			}
+			continue
+		}
 		if !strings.Contains(buf.String(), `"bespoke"`) || !strings.Contains(buf.String(), ".project.yml") {
 			t.Errorf("%s: warning %q", name, buf.String())
 		}

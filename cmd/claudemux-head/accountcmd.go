@@ -128,6 +128,9 @@ func projectAccountFor(cfg ClaudeConfig, dir string, stderr io.Writer) string {
 		return ""
 	}
 	if _, err := cfg.ConfigDir(name); err != nil {
+		if len(cfg.Accounts) == 0 {
+			return "" // no claude: block here, so a project's account means nothing: stay quiet
+		}
 		fmt.Fprintf(stderr, "claudemux: %s names claude account %q, which is not configured here; using %s\n",
 			filepath.Base(projectConfigPath(dir)), name, cfg.Default())
 		return ""

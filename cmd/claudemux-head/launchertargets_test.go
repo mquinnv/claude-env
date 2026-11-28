@@ -115,17 +115,23 @@ func TestLauncherDeclaresRestoreOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(src)
-	if !strings.Contains(s, `getopts "ndwWr:N:C:"`) {
-		t.Error(`getopts does not declare r:, N:, C:`)
+	if !strings.Contains(s, `getopts "ndwWr:a:N:C:"`) {
+		t.Error(`getopts does not declare r:, a:, N:, C:`)
 	}
 	body, ok := shellFuncBody(s, "create_session")
 	if !ok {
 		t.Fatal("create_session not found")
 	}
-	for _, want := range []string{`--resume $RESUME_ID`, `EXACT_NAME`, `CLAUDE_DIR`} {
+	for _, want := range []string{`claude_base_cmd`, `"$RESUME_ID"`, `EXACT_NAME`, `CLAUDE_DIR`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("create_session does not use %s", want)
 		}
+	}
+	if !strings.Contains(body, `"$RESUME_ID" "$session_name"`) {
+		t.Error("create_session does not pass the tmux session name to claude_base_cmd")
+	}
+	if cb, ok := shellFuncBody(s, "claude_base_cmd"); !ok || !strings.Contains(cb, `--resume $2`) {
+		t.Error("claude_base_cmd does not pass --resume")
 	}
 	rip, ok := shellFuncBody(s, "run_in_pane")
 	if !ok || !strings.Contains(rip, `-c "$3"`) {

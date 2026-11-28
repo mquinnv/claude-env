@@ -74,22 +74,40 @@ const permitProbeWindow = 30 * time.Second
 // the slack is for a statusline or a wrapped hint below it.
 const permitDialogTailLines = 6
 
+// permitPlanTailLines is the same window for the plan-approval dialog, with
+// room for its choices to wrap. Its blank filler rows are not counted.
+const permitPlanTailLines = 10
+
+// permitPlanQuestion ends the plan-approval dialog's question line.
+const permitPlanQuestion = "Would you like to proceed?"
+
 // permissionDialogUp reports whether a capture of the claude pane ends in a
-// permission dialog. Every such dialog — Bash, Edit, MCP — closes with an
-// "Esc to cancel" footer where the prompt box would otherwise be. Only the
-// tail counts: the same words further up are conversation, not a dialog.
+// permission dialog. Bash, Edit and MCP dialogs close with an "Esc to cancel"
+// footer where the prompt box would otherwise be; the plan-approval dialog
+// has no such footer and is recognised by its question line with a numbered
+// block starting at "1." directly under it. The row labels are not matched:
+// row 1 depends on the account and mode. Only the tail counts: the same words
+// further up are conversation, not a dialog.
 func permissionDialogUp(capture string) bool {
 	lines := strings.Split(capture, "\n")
 	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < permitDialogTailLines; i-- {
+	below := "" // the nearest non-blank line under the current one
+	for i := len(lines) - 1; i >= 0 && seen < permitPlanTailLines; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
 			continue
 		}
 		seen++
-		if strings.Contains(strings.ToLower(line), "esc to cancel") {
+		if seen <= permitDialogTailLines && strings.Contains(strings.ToLower(line), "esc to cancel") {
 			return true
 		}
+		if strings.HasSuffix(line, permitPlanQuestion) {
+			row := strings.TrimSpace(strings.TrimPrefix(below, "\u276f"))
+			if strings.HasPrefix(row, "1. ") {
+				return true
+			}
+		}
+		below = line
 	}
 	return false
 }

@@ -10,7 +10,7 @@
 # One of: red blue green yellow purple orange pink cyan — or a #hex value.
 color: blue
 
-# Passed to `claude -n`, naming the session in Claude Code.
+# Titlebar and lobby label. Claude's session name is the tmux session name.
 name: my-project
 
 # This project's badge: leads the tmux window name, sits in the status pane's
@@ -52,3 +52,9 @@ name: my-project
 # repo's GitHub org through `onepassword.accounts` in ~/.config/claudemux/config.yml,
 # then falls back to `onepassword.default_account`, then to op's own default.
 # op_account: my.1password.com
+
+# Claude account for this project, one of the names under `claude.accounts` in
+# ~/.config/claudemux/config.yml. Optional: without it the project gets
+# `claude.default_account`; `claudemux -a <name>` overrides both. An unknown
+# name is an error.
+# claude_account: work

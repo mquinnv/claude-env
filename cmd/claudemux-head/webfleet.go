@@ -26,17 +26,13 @@ type webHeadline struct {
 type webFleet struct {
 	mu       sync.RWMutex
 	snap     swSnapshot
+	raw      []swSession // the snapshot's sessions before the privacy filter; the token-gated remotes only (glasses and phone)
 	rl       RateLimits
 	rlOK     bool
 	windows  []ModelWindow
+	accounts []webAccountFacts
 	taken    time.Time
 	headline webHeadline
-
-	// all is the snapshot BEFORE privacy filtering. Only the remote control
-	// API reads it (webremote.go), and only behind its token: the owner
-	// answering their own sessions from a phone must see every one of them,
-	// including the private repos teammates are kept away from.
-	all []swSession
 
 	// title is the page's heading (web.title); privacy drops sessions the
 	// page must not show (web.hide_private_orgs). Both are set once at
@@ -47,23 +43,39 @@ type webFleet struct {
 
 func newWebFleet() *webFleet { return &webFleet{title: defaultWebTitle} }
 
-// publish replaces the fleet facts. Only the lobby's Update calls it.
-func (w *webFleet) publish(snap swSnapshot, rl RateLimits, rlOK bool, windows []ModelWindow, taken time.Time) {
+// webAccountFacts is one account for the page (multi mode only): the
+// account, its badge colour as "#rrggbb", and its own budget facts. A
+// BadgeOnly account only colours session badges and draws no meter row.
+type webAccountFacts struct {
+	Name      string
+	Color     string
+	RL        RateLimits
+	RLOK      bool
+	Windows   []ModelWindow
+	BadgeOnly bool
+}
+
+// publish replaces the fleet facts. Only the lobby's Update calls it. rl,
+// rlOK and windows are the default account's, the page's legacy budget;
+// accounts is the per-account rows, none in single mode.
+func (w *webFleet) publish(snap swSnapshot, rl RateLimits, rlOK bool, windows []ModelWindow, taken time.Time, accounts ...webAccountFacts) {
 	// Filtered here, before anything reads it, so hidden sessions reach
-	// neither the page, its counts, nor the headline model's prompt. w.all
-	// keeps the unfiltered list for the token-gated remote only (see the all
-	// field); the remote does send those sessions' screens to the summary
-	// model when drafting replies. snap is a copy; reassigning its slice leaves the lobby's own
-	// untouched.
-	all := append([]swSession(nil), snap.Sessions...)
+	// neither the page, its counts, nor the headline model's prompt. snap is
+	// a copy; reassigning its slice leaves the lobby's own untouched.
+	raw := append([]swSession(nil), snap.Sessions...)
 	snap.Sessions = w.privacy.visible(snap.Sessions)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.all = all
+	w.raw = raw
 	w.snap = snap
 	w.rl = rl
 	w.rlOK = rlOK
 	w.windows = append([]ModelWindow(nil), windows...)
+	w.accounts = nil
+	for _, a := range accounts {
+		a.Windows = append([]ModelWindow(nil), a.Windows...)
+		w.accounts = append(w.accounts, a)
+	}
 	w.taken = taken
 }
 
@@ -81,12 +93,13 @@ func (w *webFleet) sessions() []swSession {
 	return append([]swSession(nil), w.snap.Sessions...)
 }
 
-// allSessions is a copy of the UNFILTERED fleet, for the remote control API
-// only (see the all field).
-func (w *webFleet) allSessions() []swSession {
+// rawSessions is a copy of the current fleet before the privacy filter. The
+// token-protected remote is the owner's own view and needs every session;
+// nothing on the public page may call this.
+func (w *webFleet) rawSessions() []swSession {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return append([]swSession(nil), w.all...)
+	return append([]swSession(nil), w.raw...)
 }
 
 // view is the JSON shape of the current facts, built under the read lock so
@@ -94,7 +107,7 @@ func (w *webFleet) allSessions() []swSession {
 func (w *webFleet) view() webFleetView {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return buildWebFleetView(w.snap, w.rl, w.rlOK, w.windows, w.taken, w.headline)
+	return buildWebFleetView(w.snap, w.rl, w.rlOK, w.windows, w.taken, w.headline, w.accounts...)
 }
 
 // The wire shape of GET /api/fleet. Times are RFC 3339 strings, "" (and
@@ -104,7 +117,19 @@ type webFleetView struct {
 	Headline *webHeadlineView `json:"headline,omitempty"`
 	Counts   webCounts        `json:"counts"`
 	Budget   *webBudget       `json:"budget,omitempty"`
+	// Accounts is one meter row per shown account, present only when more
+	// than one account is configured. Budget stays alongside it (the default
+	// account's), so a page that predates accounts keeps working.
+	Accounts []webAccountView `json:"accounts,omitempty"`
 	Sessions []webSession     `json:"sessions"`
+}
+
+// webAccountView is one account's row: its badge and, when its rate-limit
+// cache is readable, the same budget fields as the legacy top-level budget.
+type webAccountView struct {
+	Name  string `json:"name"`
+	Color string `json:"color"`
+	*webBudget
 }
 
 type webHeadlineView struct {
@@ -154,6 +179,10 @@ type webSession struct {
 	ContextPct  *int   `json:"context_pct,omitempty"`
 	CtxColor    string `json:"context_color,omitempty"`
 	Model       string `json:"model,omitempty"`
+	// Account / AccountColor are the session's account badge, omitted in
+	// single mode and for a session that publishes no known account.
+	Account      string `json:"account,omitempty"`
+	AccountColor string `json:"account_color,omitempty"`
 	// PR is the session's active pull request as "#N" and PRURL its GitHub
 	// page, both omitted when the session has linked none.
 	PR          string `json:"pr,omitempty"`
@@ -218,8 +247,24 @@ func webStateWord(raw string) string {
 	return raw
 }
 
-func buildWebFleetView(snap swSnapshot, rl RateLimits, rlOK bool, windows []ModelWindow, taken time.Time, h webHeadline) webFleetView {
+func buildWebFleetView(snap swSnapshot, rl RateLimits, rlOK bool, windows []ModelWindow, taken time.Time, h webHeadline, accounts ...webAccountFacts) webFleetView {
 	v := webFleetView{TakenAt: webTime(taken), Sessions: []webSession{}}
+	now := taken
+	if now.IsZero() {
+		now = time.Now()
+	}
+	acctColor := map[string]string{}
+	for _, a := range accounts {
+		acctColor[a.Name] = a.Color
+		if a.BadgeOnly {
+			continue
+		}
+		av := webAccountView{Name: a.Name, Color: a.Color}
+		if a.RLOK {
+			av.webBudget = webBudgetFor(a.RL, a.Windows, now)
+		}
+		v.Accounts = append(v.Accounts, av)
+	}
 	for _, s := range snap.Sessions {
 		ws := webSession{
 			Name:        s.Name,
@@ -248,6 +293,9 @@ func buildWebFleetView(snap swSnapshot, rl RateLimits, rlOK bool, windows []Mode
 		if isHex6(s.Color) {
 			ws.Color = "#" + s.Color
 		}
+		if c, ok := acctColor[s.Account]; ok && s.Account != "" {
+			ws.Account, ws.AccountColor = s.Account, c
+		}
 		// The lobby row's action symbol (bell, brain, wrench...), unpadded.
 		if k, ok := publishedStateKind(s.State); ok {
 			ws.StateEmoji = strings.TrimSpace(stateEmoji(k))
@@ -275,21 +323,7 @@ func buildWebFleetView(snap swSnapshot, rl RateLimits, rlOK bool, windows []Mode
 		}
 	}
 	if rlOK {
-		now := taken
-		if now.IsZero() {
-			now = time.Now()
-		}
-		b := &webBudget{
-			FiveHour: webWindow{UsedPct: rl.FiveHour.UsedPercent, ResetsAt: webTime(rl.FiveHour.ResetsAt),
-				Color: paceColor(rl.FiveHour.UsedPercent, rl.FiveHour.ResetsAt, fiveHourWindow, now)},
-			Weekly: webWindow{UsedPct: rl.SevenDay.UsedPercent, ResetsAt: webTime(rl.SevenDay.ResetsAt),
-				Color: paceColor(rl.SevenDay.UsedPercent, rl.SevenDay.ResetsAt, weekWindow, now)},
-		}
-		for _, mw := range windows {
-			b.Models = append(b.Models, webModelWindow{Name: mw.Name, UsedPct: mw.UsedPercent, ResetsAt: webTime(mw.ResetsAt),
-				Color: paceColor(mw.UsedPercent, mw.ResetsAt, weekWindow, now)})
-		}
-		v.Budget = b
+		v.Budget = webBudgetFor(rl, windows, now)
 	}
 	if h.Text != "" {
 		v.Headline = &webHeadlineView{
@@ -299,6 +333,21 @@ func buildWebFleetView(snap swSnapshot, rl RateLimits, rlOK bool, windows []Mode
 		}
 	}
 	return v
+}
+
+// webBudgetFor is one account's budget facts as the page draws them.
+func webBudgetFor(rl RateLimits, windows []ModelWindow, now time.Time) *webBudget {
+	b := &webBudget{
+		FiveHour: webWindow{UsedPct: rl.FiveHour.UsedPercent, ResetsAt: webTime(rl.FiveHour.ResetsAt),
+			Color: paceColor(rl.FiveHour.UsedPercent, rl.FiveHour.ResetsAt, fiveHourWindow, now)},
+		Weekly: webWindow{UsedPct: rl.SevenDay.UsedPercent, ResetsAt: webTime(rl.SevenDay.ResetsAt),
+			Color: paceColor(rl.SevenDay.UsedPercent, rl.SevenDay.ResetsAt, weekWindow, now)},
+	}
+	for _, mw := range windows {
+		b.Models = append(b.Models, webModelWindow{Name: mw.Name, UsedPct: mw.UsedPercent, ResetsAt: webTime(mw.ResetsAt),
+			Color: paceColor(mw.UsedPercent, mw.ResetsAt, weekWindow, now)})
+	}
+	return b
 }
 
 // webFingerprint hashes what the headline is written from — the facts that

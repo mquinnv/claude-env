@@ -38,36 +38,34 @@ import (
 // one session at a time. The summary model drafts replies for the session on screen
 // and prefetches drafts for the next stop in the queue, so a view can start
 // up to two billed calls (this session's, and a prefetch for the next stop);
-// a prefetched stop costs nothing when you reach it (remotesuggest.go). The
+// a prefetched stop costs nothing when you reach it (webremotesuggest.go). The
 // keyboard is always there too.
 
 //go:embed webremote.html
 var webRemoteHTML []byte
 
 const (
-	// remoteTokenKey names the secret, looked up like ANTHROPIC_API_KEY.
-	remoteTokenKey = "CLAUDEMUX_REMOTE_TOKEN"
 	// remoteTokenMinLen refuses a token short enough to guess over a tailnet;
 	// it counts bytes.
 	remoteTokenMinLen = 16
-	// remoteMaxReplies and remoteReplyMaxRunes bound web.replies (config.go).
-	remoteMaxReplies    = 6
-	remoteReplyMaxRunes = 200
+	// webMaxReplies and webReplyMaxRunes bound web.replies (config.go).
+	webMaxReplies    = 6
+	webReplyMaxRunes = 200
 	// remoteTextMaxRunes bounds what one send may type.
 	remoteTextMaxRunes = 8000
 	// remoteDeferReasonMaxRunes bounds a defer reason set from the phone.
 	remoteDeferReasonMaxRunes = 200
 	// remoteScreenLines is how much of the claude pane the page shows.
 	remoteScreenLines = 120
-	// remoteBodyMax bounds a POST body.
-	remoteBodyMax = 64 << 10
+	// webRemoteBodyMax bounds a POST body.
+	webRemoteBodyMax = 64 << 10
 	// remoteEscapeSettle is the pause after an Esc that closes a dialog,
 	// before typing into the prompt it reveals.
 	remoteEscapeSettle = 400 * time.Millisecond
 )
 
-// defaultRemoteReplies are the canned answers when web.replies is unset.
-var defaultRemoteReplies = []string{"yes, go ahead", "continue", "commit and push"}
+// defaultWebReplies are the canned answers when web.replies is unset.
+var defaultWebReplies = []string{"yes, go ahead", "continue", "commit and push"}
 
 // remoteKeys is every key the API accepts (a superset of what the page's
 // buttons send). Digits pick a dialog option;
@@ -222,9 +220,9 @@ func (e *remoteTokenError) Public() string { return e.public }
 // *remoteTokenError.
 const remoteSetupFallback = "the remote is not set up; details go to the file named by CLAUDEMUX_TEARDOWN_LOG, if set"
 
-// remoteToken reads the secret. When it is unset or too short to trust it
+// webRemoteToken reads the secret. When it is unset or too short to trust it
 // returns "" and a *remoteTokenError saying why.
-func remoteToken(cfg Config) (string, error) {
+func webRemoteToken(cfg Config) (string, error) {
 	tok := configValue(cfg.Summary.APIKeyFile, remoteTokenKey)
 	if tok == "" {
 		missing := remoteTokenKey + " is not set (looked in the environment and the summary key file)"
@@ -258,7 +256,7 @@ func remoteSetupReason(tokenErr error) string {
 }
 
 func newWebRemote(fleet *webFleet, cfg Config, token string, gen remoteSuggester) *webRemote {
-	replies := defaultRemoteReplies
+	replies := defaultWebReplies
 	if len(cfg.Web.Replies) > 0 {
 		replies = nil
 		for _, r := range cfg.Web.Replies {
@@ -441,8 +439,8 @@ func remoteDialog(state string) bool {
 	return state == "Asking" || state == "Tool:AskUserQuestion" || state == "Awaiting"
 }
 
-// remoteEpisode is the opaque episode id for s.
-func remoteEpisode(s swSession) string {
+// webRemoteEpisode is the opaque episode id for s.
+func webRemoteEpisode(s swSession) string {
 	return s.State + "@" + s.Since.UTC().Format(time.RFC3339Nano)
 }
 
@@ -453,7 +451,7 @@ func toRemoteSession(s swSession, queue int) remoteSession {
 		State:       webStateWord(s.State),
 		Waiting:     isWaiting(s.State),
 		Dialog:      remoteDialog(s.State),
-		Episode:     remoteEpisode(s),
+		Episode:     webRemoteEpisode(s),
 		Since:       webTime(s.Since),
 		Topic:       s.Topic,
 		Summary:     s.Summary,
@@ -498,7 +496,7 @@ func conductQueue(sessions []swSession) []swSession {
 }
 
 func (r *webRemote) queueView() remoteQueueView {
-	all := r.fleet.allSessions()
+	all := r.fleet.rawSessions()
 	q := conductQueue(all)
 	pos := map[string]int{}
 	v := remoteQueueView{Sessions: []remoteSession{}, Queue: []string{}, Replies: r.replies, Suggest: r.suggest.enabled()}
@@ -521,7 +519,7 @@ func (r *webRemote) handleQueue(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (r *webRemote) lookup(name string) (swSession, bool) {
-	for _, s := range r.fleet.allSessions() {
+	for _, s := range r.fleet.rawSessions() {
 		if s.Name == name {
 			return s, true
 		}
@@ -548,7 +546,7 @@ func (r *webRemote) handleSession(w http.ResponseWriter, req *http.Request) {
 		remoteError(w, http.StatusNotFound, "gone", "no session named "+strconv.Quote(name))
 		return
 	}
-	queue := conductQueue(r.fleet.allSessions())
+	queue := conductQueue(r.fleet.rawSessions())
 	pos := 0
 	for i, q := range queue {
 		if q.Name == s.Name {
@@ -694,7 +692,7 @@ type remoteOK struct {
 }
 
 func decodeRemote(w http.ResponseWriter, req *http.Request, v any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, remoteBodyMax))
+	dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, webRemoteBodyMax))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		remoteError(w, http.StatusBadRequest, "body", "bad request body: "+err.Error())
@@ -724,7 +722,7 @@ func (r *webRemote) target(w http.ResponseWriter, name, episode string, send boo
 		remoteError(w, http.StatusConflict, "nopane", name+" has no claude pane")
 		return s, false
 	}
-	if episode != "" && episode != remoteEpisode(s) {
+	if episode != "" && episode != webRemoteEpisode(s) {
 		remoteError(w, http.StatusConflict, "moved", name+" has moved on since you looked: now "+webStateWord(s.State))
 		return s, false
 	}

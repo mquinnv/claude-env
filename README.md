@@ -391,6 +391,72 @@ from Host names it doesn't recognize, whatever address it's actually bound to
 — so a stray port-forward, or a hostile page that rebinds its own DNS to the
 node's Tailscale address, gets a 403 rather than a look at your prompts.
 
+### Glasses remote
+
+With `remote.enabled`, the same web server also answers for a pair of Even G2
+glasses and their R1 ring: the glasses show the next session that is waiting on
+you, and a tap on the ring answers it — no keyboard, no voice. The app is in
+[`glasses/`](glasses/README.md), which covers packing and installing it.
+
+```yaml
+web:
+  listen: tailscale:7474
+remote:
+  enabled: true
+```
+
+The token goes in the env file `summary.api_key_file` points at (or the process
+environment), as `CLAUDEMUX_REMOTE_TOKEN`. The `/remote/` routes exist only when
+all three are set — `remote.enabled`, `web.listen` and a non-empty token — and
+the lobby's status line says which is missing. Unlike the status page, these
+routes act on sessions, so every request needs the token as a bearer header on
+top of the tailnet guard. Like the page, they are up exactly while the lobby is
+open, and the lobby reads the config at start: set it, then restart the lobby.
+
+The glasses walk the same queue the conductor does. What each kind of wait
+offers:
+
+- **A question** (`AskUserQuestion`, one question, single choice): its options.
+  Multi-select and multi-question dialogs say `answer at the desk`.
+- **A permission prompt** for Bash, Edit or Write (titled `Bash command`,
+  `Edit file`, `Create file`): the dialog's own rows. Anything broader than a
+  plain `Yes` or `No` — "always allow", "switch to auto mode" — takes a second
+  tap, and so does the plain `Yes` unless the title, the file name and the
+  whole command or diff fit in the glasses' three body lines (a three-line
+  command does not) and the whole prompt is short. The glasses show the
+  title, the file name (Edit, Write), the command or diff, then Claude's
+  description. Any other permission dialog, and one where a row
+  has been Tab-amended into a text field, says `answer at the desk`.
+- **A plan approval**: the rows that start with `Yes`; approving with the first
+  row (auto mode, on accounts that have it) takes a second tap. Plan approvals
+  count as waiting everywhere now, the conductor included.
+- **An idle session**: the fixed `remote.replies` first, then up to three
+  suggested replies written by `summary.model` from the session's last message
+  (the end of that message is what the glasses show). Suggestions arrive a
+  moment after the session does, below the fixed replies, so they never move
+  the row you are on.
+
+Once a reply or key has gone out, the session shows `sent` with nothing to
+press until its state moves on, so a second tap cannot send it twice. A
+session whose pane cannot be read shows `cannot read pane` with only defer
+and skip.
+
+Every wait also offers **defer** (a plain lobby defer with the text
+`deferred from glasses`: no link, and no automatic nudge) and **skip**
+(someone else first, as in the conductor). Double-tap switches to a list of
+every session, and a tap there opens one; an opened session stays on the
+glasses until you answer it, defer it or skip it, and then they go back to
+the queue.
+
+The lobby never types what the glasses send. A request names an option the lobby
+itself offered, and the lobby re-reads the pane first: if the dialog on screen is
+no longer the one the glasses showed — you answered at the desk, or it moved on —
+nothing is sent and the glasses redraw. A dialog is answered with its one digit
+key and no Enter; a reply is typed only into a provably empty prompt. Suggested
+replies are filtered in code before they are offered: nothing with control
+characters, nothing ending in a question mark, nothing starting with `!` or `/`,
+nothing granting standing permission.
+
 The headline is a billable call on your key, gated the way the per-session
 summary is: it only fires when a session's state, topic, summary or blocker
 changes, and never more often than `web.headline_interval` (default `2m`). Timers
@@ -561,6 +627,7 @@ Restore uses three launcher options `claudemux` gained for this (see
   fails rather than attach if a session by that name already exists, since
   restore must never merge into another session.
 - `-r session-id` — resume this claude conversation (`claude --resume`).
+- `-a account` — launch on this Claude account (see **Multiple Claude accounts**).
 - `-C dir` — start the claude pane in this directory instead of the launch
   dir. Ignored if the directory no longer exists (a worktree since
   removed) — claude starts in the launch dir instead.
@@ -882,6 +949,15 @@ onepassword:
   default_account: ""
   accounts: {}
 
+# Several Claude logins; see "Multiple Claude accounts". Omit for one login.
+# claude:
+#   default_account: work
+#   accounts:
+#     work:
+#       config_dir: ~/.claude-accounts/work
+#       color: blue            # optional badge color
+#     personal: {}             # no config_dir = ~/.claude
+
 launch:
   auto_worktree: false
   layout: ""
@@ -1049,6 +1125,16 @@ web:
   bytes; hex from `openssl rand -hex 16` is easiest) in the lobby's environment or `summary.api_key_file`.
 - `web.replies` — the remote's quick replies, in order. Empty keeps the defaults
   (`yes, go ahead`, `continue`, `commit and push`). Up to 6, each 1–200 characters.
+- `remote.enabled` — serve the token-protected `/remote/` routes for the glasses
+  (see **Glasses remote** above). Default `false`. Needs `web.listen` and
+  `CLAUDEMUX_REMOTE_TOKEN`.
+- `remote.replies` — the fixed replies offered on an idle session, each 1 to 80
+  characters with no control or format characters. A list replaces the
+  defaults (`Yes, go ahead`, `Continue`, `No, stop and wait for me`); `[]`
+  offers none.
+- `remote.suggest` — offer suggested replies on an idle session. Default `true`;
+  it uses `summary.model` and the summaries' API key, and is off when
+  `summary.enabled` is false or there is no key.
 - `web.headline_interval` — the floor between fleet-headline calls, with
   `summary.min_interval`'s rules: it bounds what the page costs, `0` means no
   floor, negative is rejected. A call only fires when the fleet's topics,
@@ -1059,6 +1145,63 @@ web:
 `sumary:` fails loudly at launch instead of quietly behaving as if you'd written nothing.
 A missing file is fine — that's just defaults.
 
+## Multiple Claude accounts
+
+If you use two Claude logins (say work and personal), switching `/login` in `~/.claude`
+breaks every live session, because their signed thinking blocks belong to the old login.
+So claudemux pins one account to each session at launch and never changes it. Declare the
+accounts in `config.yml`:
+
+```yaml
+claude:
+  default_account: work
+  accounts:
+    work:
+      config_dir: ~/.claude-accounts/work
+      color: blue          # optional badge color; claudemux picks one if unset
+    personal: {}           # no config_dir = the login already in ~/.claude
+```
+
+An account with no `config_dir` uses `~/.claude` and launches with `CLAUDE_CONFIG_DIR`
+unset; at most one account may do that. Names match `[a-z0-9][a-z0-9_-]{0,31}`. With no
+`claude:` block nothing changes: one implicit account, no badges.
+
+The account for a launch is, highest first: `claudemux -a <account>`,
+`claude_account: <name>` in the project's `.claudemux.yml` (or `.project.yml`), then
+`claude.default_account`. `default_account` is required once any account is declared:
+leaving it unset, or naming an account that isn't listed, is a startup error. An unknown
+`-a` name is an error that names it. A project file that names an account this machine
+hasn't configured is skipped (with a warning, unless there is no `claude:` block), so
+a committed `claude_account` never blocks a teammate's launch. The account covers the whole tmux session (shell
+pane and hooks included). Handoffs resolve the *target* project's account. With more than
+one account configured, sessions show an account badge and the lobby shows a meter row
+per account; an account whose meters can't be read yet shows `meters unavailable`.
+
+Resuming (`-r <id>`, reboot restore) always uses the account recorded for that session;
+a `-a` that contradicts the record is an error rather than a switch. A session with no
+recorded account (one started before accounts were configured) runs on `~/.claude`: it
+resumes there, reboot restore relaunches it there, and the lobby and web page badge it as
+the `~/.claude` account.
+
+Manage account folders with the head binary:
+
+```bash
+claudemux-head account setup <name>   # create the folder, symlink the shared parts of ~/.claude
+claudemux-head account check [name]   # report missing or replaced symlinks
+claudemux-head account login <name>   # throwaway claude on that account: run /login, then /exit
+claudemux-head account list           # accounts and their folders
+```
+
+`setup` links what describes you or the machine (settings, `CLAUDE.md`, skills, plugins,
+`projects/`, history) and leaves the login (`.claude.json`, keychain item) per account.
+When the account has no `.claude.json` yet, `setup` seeds one from `~/.claude.json`
+without its login and account keys (`oauthAccount`, `userID`, subscription, org and
+API-key state), so onboarding and project trust carry over; an existing one is never
+touched. **Run `claudemux-head account login <name>` once before launching detached
+sessions on a new account**, or they stop at the login screen. Your user-level MCP servers from the `~/.claude` account are synced into the others at
+launch. **MCP logins are per account — run `/mcp` once in each.** The lobby also warns at
+startup when an account folder needs repair.
+
 ## `.claudemux.yml`
 
 `claudemux` reads an optional `.claudemux.yml` from the root of the project directory you
@@ -1066,7 +1209,7 @@ launch it in. See [`.claudemux.yml.example`](.claudemux.yml.example) for the ful
 
 ```yaml
 color: blue          # tmux status-bar / iTerm2 tab color
-name: my-project      # passed to `claude -n`
+name: my-project      # titlebar and lobby label (Claude's session name is the tmux name)
 emoji: 🧵             # this project's badge (optional)
 description: Terminal multiplexer for a fleet of Claude sessions  # one line, shown on the web page (optional)
 worktree: true        # opt this project in/out of the auto-worktree marker (optional)
@@ -1074,6 +1217,7 @@ shell_size: 40%       # how big this project's shell pane is (optional)
 shell_command: gh-hud --repo mquinnv/claudemux  # run it in that pane (optional)
 op_env: abcdefghijklmnopqrstuvwxyz  # 1Password Environment ID (optional)
 op_account: my.1password.com        # 1Password account for op_env (optional)
+claude_account: work                # Claude account for this project (optional)
 ```
 
 `shell_size` and `shell_command` override `launch.shell_size` / `launch.shell_command`

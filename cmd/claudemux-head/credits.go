@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/text/unicode/norm"
 	"io"
 	"net/http"
 	"net/url"
@@ -125,12 +126,12 @@ func fetchPrepaidCreditStatus(ctx context.Context, client *http.Client, base str
 
 // Resolve the active Claude profile without ever persisting its bearer token.
 // Custom profiles use their own config, secure store, and credit cache.
-func creditProfile() (org, dir string, err error) {
+func creditProfile(configDir string) (org, dir string, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", "", err
 	}
-	dir = os.Getenv("CLAUDE_CONFIG_DIR")
+	dir = configDir
 	config := filepath.Join(home, ".claude.json")
 	if dir == "" {
 		dir = filepath.Join(home, ".claude")
@@ -155,21 +156,40 @@ func creditProfile() (org, dir string, err error) {
 	return body.Account.Org, dir, nil
 }
 
-func creditToken(ctx context.Context, dir string) (string, error) {
-	storeDir, custom := os.LookupEnv("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-	if !custom {
-		storeDir = dir
-	} else if storeDir == "" {
-		home, _ := os.UserHomeDir()
-		storeDir = filepath.Join(home, ".claude")
+// credentialService picks the keychain service and the credentials-file
+// directory for an account's config dir, the way Claude Code does. With
+// CLAUDE_SECURESTORAGE_CONFIG_DIR set the old behaviour stands (that value
+// names the store, hashed when non-empty). Otherwise the ~/.claude account
+// (dir "") is unhashed, and any non-empty dir, ~/.claude included, is hashed
+// over the exact CLAUDE_CONFIG_DIR string as passed, NFC-normalized. The decision comes
+// from the dir argument, never the process env: the lobby runs with no
+// CLAUDE_CONFIG_DIR yet polls credits for the default account.
+func credentialService(dir string, env func(string) (string, bool)) (service, fileDir string) {
+	service = "Claude Code-credentials"
+	home, _ := os.UserHomeDir()
+	if store, custom := env("CLAUDE_SECURESTORAGE_CONFIG_DIR"); custom {
+		if store == "" {
+			return service, filepath.Join(home, ".claude")
+		}
+		return service + "-" + dirHash(store), store
 	}
+	// Claude Code hashes whenever CLAUDE_CONFIG_DIR is set, even to ~/.claude,
+	// and hashes the literal string; only an empty dir is the unhashed item.
+	if dir == "" {
+		return service, filepath.Join(home, ".claude")
+	}
+	return service + "-" + dirHash(dir), dir
+}
+
+func dirHash(dir string) string {
+	sum := sha256.Sum256([]byte(norm.NFC.String(dir)))
+	return fmt.Sprintf("%x", sum[:4])
+}
+
+func creditToken(ctx context.Context, dir string) (string, error) {
+	service, storeDir := credentialService(dir, os.LookupEnv)
 	var blob []byte
 	if runtime.GOOS == "darwin" {
-		service := "Claude Code-credentials"
-		if custom && os.Getenv("CLAUDE_SECURESTORAGE_CONFIG_DIR") != "" || !custom && os.Getenv("CLAUDE_CONFIG_DIR") != "" {
-			hash := sha256.Sum256([]byte(storeDir))
-			service += fmt.Sprintf("-%x", hash[:4])
-		}
 		// Never put the token on an argument list or in diagnostics. The
 		// keychain may be locked; the enclosing timeout bounds that wait.
 		blob, _ = exec.CommandContext(ctx, "security", "find-generic-password", "-w", "-s", service).Output()
@@ -278,7 +298,7 @@ type creditMsg struct{ credits PrepaidCredits }
 // Use the first exhausted limits snapshot, rather than a timer that can run
 // before startup has loaded those limits. Read the shared cache frequently so
 // all views converge; refreshCreditCache bounds real network reads by a minute.
-func startCreditRefresh(rateOK bool, rl RateLimits, models []ModelWindow, loading *bool, checkedAt, now time.Time) tea.Cmd {
+func startCreditRefresh(rateOK bool, rl RateLimits, models []ModelWindow, loading *bool, checkedAt, now time.Time, configDir string) tea.Cmd {
 	if !rateOK || *loading || !exhaustedBudget(rl, models, now) {
 		return nil
 	}
@@ -286,7 +306,7 @@ func startCreditRefresh(rateOK bool, rl RateLimits, models []ModelWindow, loadin
 		return nil
 	}
 	*loading = true
-	return creditsCmd(true)
+	return creditsCmd(true, configDir)
 }
 
 func mergeCreditResult(previous, next PrepaidCredits, now time.Time) PrepaidCredits {
@@ -325,7 +345,7 @@ func exhaustedBudget(rl RateLimits, models []ModelWindow, now time.Time) bool {
 	return false
 }
 
-func creditsCmd(needed bool) tea.Cmd {
+func creditsCmd(needed bool, configDir string) tea.Cmd {
 	return func() tea.Msg {
 		if !needed {
 			return creditMsg{}
@@ -337,7 +357,7 @@ func creditsCmd(needed bool) tea.Cmd {
 				return creditMsg{}
 			}
 		}
-		org, dir, err := creditProfile()
+		org, dir, err := creditProfile(configDir)
 		if err != nil {
 			return creditMsg{}
 		}
@@ -346,7 +366,7 @@ func creditsCmd(needed bool) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		out := refreshCreditCache(ctx, cache, time.Now(), func(ctx context.Context) (PrepaidCredits, error) {
-			token, err := creditToken(ctx, dir)
+			token, err := creditToken(ctx, configDir)
 			if err != nil {
 				return PrepaidCredits{}, err
 			}

@@ -59,7 +59,7 @@ func TestLiveSessionIDs(t *testing.T) {
 
 func TestRestoreArgs(t *testing.T) {
 	exists := func(p string) bool { return p != "/gone" }
-	args, err := restoreArgs(lostRec("remix-2", "abc", "/p/remix", "/p/remix/wt", 1, false), exists)
+	args, err := restoreArgs(lostRec("remix-2", "abc", "/p/remix", "/p/remix/wt", 1, false), ClaudeConfig{}, exists)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,15 +69,15 @@ func TestRestoreArgs(t *testing.T) {
 	}
 	// cwd same as launch dir, or gone: no -C.
 	for _, cwd := range []string{"/p/remix", "/gone", ""} {
-		args, _ := restoreArgs(lostRec("r", "abc", "/p/remix", cwd, 1, false), exists)
+		args, _ := restoreArgs(lostRec("r", "abc", "/p/remix", cwd, 1, false), ClaudeConfig{}, exists)
 		if strings.Contains(strings.Join(args, " "), "-C") {
 			t.Errorf("cwd %q: unexpected -C in %v", cwd, args)
 		}
 	}
-	if _, err := restoreArgs(lostRec("r", "abc", "/gone", "", 1, false), exists); err == nil {
+	if _, err := restoreArgs(lostRec("r", "abc", "/gone", "", 1, false), ClaudeConfig{}, exists); err == nil {
 		t.Error("missing launch dir: want error")
 	}
-	if _, err := restoreArgs(lostRec("r", "bad id", "/p", "", 1, false), exists); err == nil {
+	if _, err := restoreArgs(lostRec("r", "bad id", "/p", "", 1, false), ClaudeConfig{}, exists); err == nil {
 		t.Error("bad session id: want error")
 	}
 }

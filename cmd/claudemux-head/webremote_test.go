@@ -172,7 +172,7 @@ type fakeSuggester struct {
 	err   error
 }
 
-func (f *fakeSuggester) SuggestReplies(_ context.Context, _ swSession, _ string, _ []string) ([]remoteSuggestion, error) {
+func (f *fakeSuggester) SuggestWebReplies(_ context.Context, _ swSession, _ string, _ []string) ([]remoteSuggestion, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -203,7 +203,7 @@ func (g *gatedSuggester) gate(since time.Time) chan struct{} {
 	return g.gates[since]
 }
 
-func (g *gatedSuggester) SuggestReplies(_ context.Context, sess swSession, _ string, _ []string) ([]remoteSuggestion, error) {
+func (g *gatedSuggester) SuggestWebReplies(_ context.Context, sess swSession, _ string, _ []string) ([]remoteSuggestion, error) {
 	g.mu.Lock()
 	g.started++
 	g.mu.Unlock()
@@ -289,7 +289,7 @@ func newTestRemoteWith(t *testing.T, fleet *webFleet, gen remoteSuggester, token
 	r.tmux = ft
 	r.vimMode = false
 	r.sleep = ft.sleep
-	h := webHandlerWith(fleet, webAllow{}, func(mux *http.ServeMux) { r.register(mux, tokenErr) })
+	h := webHandlerWith(fleet, webAllow{}, nil, func(mux *http.ServeMux) { r.register(mux, tokenErr) })
 	return r, ft, h
 }
 
@@ -357,7 +357,7 @@ type remoteRoute struct {
 }
 
 func remoteRoutes(s swSession) []remoteRoute {
-	ep := remoteEpisode(s)
+	ep := webRemoteEpisode(s)
 	return []remoteRoute{
 		{"GET", "/api/remote/queue", nil},
 		{"GET", "/api/remote/session?name=a", nil},
@@ -379,7 +379,7 @@ func routeBody(t *testing.T, rt remoteRoute) string {
 	return string(b)
 }
 
-func TestRemoteRequiresToken(t *testing.T) {
+func TestWebRemoteRequiresToken(t *testing.T) {
 	s := idleSession()
 	_, ft, h := newTestRemote(t, testFleet(s), nil)
 	ft.screens["%1"] = idleScreen("")
@@ -418,7 +418,7 @@ func TestRemoteEmptyTokenNeverAuthorizes(t *testing.T) {
 	_, ft, h := newTestRemoteWith(t, testFleet(s), nil, "", nil)
 	ft.screens["%1"] = dialogScreen()
 	for _, auth := range []string{"", "Bearer ", "Bearer    ", "Bearer \t"} {
-		rec := remoteDoRaw(t, h, "POST", "/api/remote/key", auth, routeBody(t, remoteRoute{body: remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: "1"}}))
+		rec := remoteDoRaw(t, h, "POST", "/api/remote/key", auth, routeBody(t, remoteRoute{body: remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: "1"}}))
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("auth %q: got %d %s, want 401", auth, rec.Code, rec.Body)
 		}
@@ -473,7 +473,7 @@ func TestRemoteSetupErrorIsReported(t *testing.T) {
 }
 
 func TestRemoteOffWithoutControl(t *testing.T) {
-	h := webHandler(testFleet(), webAllow{})
+	h := webHandler(testFleet(), webAllow{}, nil)
 	for _, p := range []string{"/remote", "/api/remote/queue"} {
 		if rec := remoteDo(t, h, "GET", p, testRemoteToken, nil); rec.Code != http.StatusNotFound {
 			t.Errorf("%s with control off: got %d, want 404", p, rec.Code)
@@ -549,7 +549,7 @@ func TestRemoteQueueOrderMatchesConductor(t *testing.T) {
 	if len(v.Sessions) != 5 {
 		t.Fatalf("sessions = %d, want all 5", len(v.Sessions))
 	}
-	if !reflect.DeepEqual(v.Replies, defaultRemoteReplies) {
+	if !reflect.DeepEqual(v.Replies, defaultWebReplies) {
 		t.Fatalf("replies = %v", v.Replies)
 	}
 	for _, s := range v.Sessions {
@@ -585,7 +585,7 @@ func TestRemoteSendTypesThenSubmits(t *testing.T) {
 	_, ft, h := newTestRemote(t, testFleet(s), nil)
 	ft.screens["%1"] = idleScreen("")
 	rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-		remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "run the tests\n"})
+		remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "run the tests\n"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
@@ -610,7 +610,7 @@ func TestRemoteSendMultiLineAndSemicolon(t *testing.T) {
 		_, ft, h := newTestRemote(t, testFleet(s), nil)
 		ft.screens["%1"] = idleScreen("")
 		rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-			remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: tc.in})
+			remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: tc.in})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%q: got %d %s", tc.in, rec.Code, rec.Body)
 		}
@@ -623,7 +623,7 @@ func TestRemoteSendMultiLineAndSemicolon(t *testing.T) {
 
 func TestRemoteSendBodyValidation(t *testing.T) {
 	s := idleSession()
-	ep := remoteEpisode(s)
+	ep := webRemoteEpisode(s)
 	sendJSON := func(text string) string {
 		b, _ := json.Marshal(remoteSendReq{Name: "a", Episode: ep, Text: text})
 		return string(b)
@@ -635,7 +635,7 @@ func TestRemoteSendBodyValidation(t *testing.T) {
 		{"over the rune cap", sendJSON(strings.Repeat("é", remoteTextMaxRunes+1)), "long"},
 		{"unknown field", `{"name":"a","episode":"` + ep + `","text":"hi","submit":true}`, "body"},
 		{"not JSON", `name=a`, "body"},
-		{"over the body cap", sendJSON(strings.Repeat("a", remoteBodyMax+1)), "body"},
+		{"over the body cap", sendJSON(strings.Repeat("a", webRemoteBodyMax+1)), "body"},
 		{"escape sequence", sendJSON("hi\x1b[2Jthere"), "control"},
 		{"bell", sendJSON("ding\x07"), "control"},
 		{"lone CR", sendJSON("one\rtwo"), "control"},
@@ -672,7 +672,7 @@ func TestRemoteSendRefusesToTypeOverADraft(t *testing.T) {
 	_, ft, h := newTestRemote(t, testFleet(s), nil)
 	ft.screens["%1"] = idleScreen("half a thought")
 	rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-		remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "continue"})
+		remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "continue"})
 	if rec.Code != http.StatusConflict || remoteCode(t, rec) != "draft" {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
@@ -680,7 +680,7 @@ func TestRemoteSendRefusesToTypeOverADraft(t *testing.T) {
 		t.Fatalf("typed anyway: %q", ft.log())
 	}
 	rec = remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-		remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "continue", Replace: true})
+		remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "continue", Replace: true})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("replace: got %d %s", rec.Code, rec.Body)
 	}
@@ -696,12 +696,12 @@ func TestRemoteSendIntoDialog(t *testing.T) {
 	_, ft, h := newTestRemote(t, testFleet(s), nil)
 	ft.screens["%1"] = dialogScreen()
 	rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-		remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "use postgres"})
+		remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "use postgres"})
 	if rec.Code != http.StatusConflict || remoteCode(t, rec) != "dialog" {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
 	rec = remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-		remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "use postgres", Escape: true})
+		remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "use postgres", Escape: true})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("escape: got %d %s", rec.Code, rec.Body)
 	}
@@ -792,7 +792,7 @@ func TestRemoteSendTmuxFailures(t *testing.T) {
 		_, ft, h := newTestRemote(t, testFleet(s), nil)
 		ft.screens["%1"] = tc.screen
 		ft.set(tc.break_)
-		tc.req.Name, tc.req.Episode = "a", remoteEpisode(s)
+		tc.req.Name, tc.req.Episode = "a", webRemoteEpisode(s)
 		rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken, tc.req)
 		if rec.Code != http.StatusBadGateway || remoteCode(t, rec) != tc.code {
 			t.Errorf("%s: got %d %s, want 502 %s", tc.what, rec.Code, rec.Body, tc.code)
@@ -816,7 +816,7 @@ func TestRemoteKeyTmuxFailure(t *testing.T) {
 	_, ft, h := newTestRemote(t, testFleet(s), nil)
 	ft.screens["%1"] = dialogScreen()
 	ft.set(func(f *fakeRemoteTmux) { f.failKeys = map[string]bool{"*": true} })
-	rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken, remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: "2"})
+	rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken, remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: "2"})
 	if rec.Code != http.StatusBadGateway || remoteCode(t, rec) != "tmux" {
 		t.Fatalf("got %d %s, want 502 tmux", rec.Code, rec.Body)
 	}
@@ -840,7 +840,7 @@ func TestRemoteWritesAreSerialized(t *testing.T) {
 	send := func(i int, s swSession, text string) {
 		defer wg.Done()
 		codes[i] = remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-			remoteSendReq{Name: s.Name, Episode: remoteEpisode(s), Text: text}).Code
+			remoteSendReq{Name: s.Name, Episode: webRemoteEpisode(s), Text: text}).Code
 	}
 	wg.Add(1)
 	go send(0, a, "first")
@@ -922,8 +922,8 @@ func TestRemoteWriteRefusedWhenEpisodeMoved(t *testing.T) {
 		path string
 		body any
 	}{
-		{"/api/remote/send", remoteSendReq{Name: "a", Episode: remoteEpisode(stale), Text: "yes"}},
-		{"/api/remote/key", remoteKeyReq{Name: "a", Episode: remoteEpisode(stale), Key: "1"}},
+		{"/api/remote/send", remoteSendReq{Name: "a", Episode: webRemoteEpisode(stale), Text: "yes"}},
+		{"/api/remote/key", remoteKeyReq{Name: "a", Episode: webRemoteEpisode(stale), Key: "1"}},
 	} {
 		rec := remoteDo(t, h, "POST", tc.path, testRemoteToken, tc.body)
 		if rec.Code != http.StatusConflict || remoteCode(t, rec) != "moved" {
@@ -940,12 +940,12 @@ func TestRemoteKeyWhitelist(t *testing.T) {
 	s.State = "Awaiting"
 	_, ft, h := newTestRemote(t, testFleet(s), nil)
 	for _, k := range []string{"C-c", "C-z", "q", "10", ""} {
-		rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken, remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: k})
+		rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken, remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: k})
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("key %q: got %d", k, rec.Code)
 		}
 	}
-	rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken, remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: "2"})
+	rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken, remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: "2"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("key 2: got %d %s", rec.Code, rec.Body)
 	}
@@ -1216,15 +1216,15 @@ func TestRemoteTokenRules(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Summary.APIKeyFile = t.TempDir() + "/env"
 	t.Setenv(remoteTokenKey, "")
-	if _, err := remoteToken(cfg); err == nil {
+	if _, err := webRemoteToken(cfg); err == nil {
 		t.Fatal("no token: want error")
 	}
 	t.Setenv(remoteTokenKey, "short")
-	if _, err := remoteToken(cfg); err == nil {
+	if _, err := webRemoteToken(cfg); err == nil {
 		t.Fatal("short token: want error")
 	}
 	t.Setenv(remoteTokenKey, testRemoteToken)
-	if tok, err := remoteToken(cfg); err != nil || tok != testRemoteToken {
+	if tok, err := webRemoteToken(cfg); err != nil || tok != testRemoteToken {
 		t.Fatalf("got %q %v", tok, err)
 	}
 }
@@ -1245,8 +1245,8 @@ func TestRemoteRepliesConfigValidation(t *testing.T) {
 		ok      bool
 	}{
 		{"exactly the cap", []string{"1", "2", "3", "4", "5", "6"}, true},
-		{"one rune over the length cap", []string{strings.Repeat("a", remoteReplyMaxRunes+1)}, false},
-		{"the length cap in multi-byte runes", []string{strings.Repeat("é", remoteReplyMaxRunes)}, true},
+		{"one rune over the length cap", []string{strings.Repeat("a", webReplyMaxRunes+1)}, false},
+		{"the length cap in multi-byte runes", []string{strings.Repeat("é", webReplyMaxRunes)}, true},
 		{"an escape sequence", []string{"ok\x1b[2J"}, false},
 		{"a C1 control", []string{"a\u009bb"}, false},
 	} {
@@ -1329,8 +1329,8 @@ func TestRemoteWriteTargetRefusals(t *testing.T) {
 		{"send to a gone session", "/api/remote/send", remoteSendReq{Name: "ghost", Episode: "x", Text: "hi"}, http.StatusNotFound, "gone"},
 		{"key to a gone session", "/api/remote/key", remoteKeyReq{Name: "ghost", Episode: "x", Key: "1"}, http.StatusNotFound, "gone"},
 		{"Escape to a gone session", "/api/remote/key", remoteKeyReq{Name: "ghost", Key: "Escape"}, http.StatusNotFound, "gone"},
-		{"send with no claude pane", "/api/remote/send", remoteSendReq{Name: "bare", Episode: remoteEpisode(bare), Text: "hi", Escape: true}, http.StatusConflict, "nopane"},
-		{"key with no claude pane", "/api/remote/key", remoteKeyReq{Name: "bare", Episode: remoteEpisode(bare), Key: "1"}, http.StatusConflict, "nopane"},
+		{"send with no claude pane", "/api/remote/send", remoteSendReq{Name: "bare", Episode: webRemoteEpisode(bare), Text: "hi", Escape: true}, http.StatusConflict, "nopane"},
+		{"key with no claude pane", "/api/remote/key", remoteKeyReq{Name: "bare", Episode: webRemoteEpisode(bare), Key: "1"}, http.StatusConflict, "nopane"},
 	} {
 		_, ft, h := newTestRemote(t, testFleet(bare), nil)
 		rec := remoteDo(t, h, "POST", tc.path, testRemoteToken, tc.body)
@@ -1356,7 +1356,7 @@ func TestRemoteSendDismissedIntoADraft(t *testing.T) {
 		ft.screens["%1"] = dialogScreen()
 		ft.escapeScreen = idleScreen("half a thought")
 		rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-			remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "use postgres", Escape: true, Replace: replace})
+			remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "use postgres", Escape: true, Replace: replace})
 		if rec.Code != http.StatusConflict || remoteCode(t, rec) != "dismissed_draft" {
 			t.Errorf("replace=%v: got %d %s, want 409 dismissed_draft", replace, rec.Code, rec.Body)
 		}
@@ -1378,7 +1378,7 @@ func TestRemoteWritesDroppedWhenClientGone(t *testing.T) {
 	firstDone := make(chan int, 1)
 	go func() {
 		firstDone <- remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-			remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "first"}).Code
+			remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "first"}).Code
 	}()
 	if got := <-typing; got != "first" {
 		t.Fatalf("typing %q, want first", got)
@@ -1389,8 +1389,8 @@ func TestRemoteWritesDroppedWhenClientGone(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	routes := []remoteRoute{
-		{"POST", "/api/remote/send", remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "second"}},
-		{"POST", "/api/remote/key", remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: "1"}},
+		{"POST", "/api/remote/send", remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "second"}},
+		{"POST", "/api/remote/key", remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: "1"}},
 		{"POST", "/api/remote/key", remoteKeyReq{Name: "a", Key: "Escape"}},
 		{"POST", "/api/remote/defer", remoteDeferReq{Name: "a", On: true}},
 	}
@@ -1720,10 +1720,10 @@ func TestRemoteEpisodeCheckedUnderTheLock(t *testing.T) {
 		body                       func(s swSession) any
 	}{
 		{"send", "/api/remote/send", "handleSend", "Idle", func(s swSession) any {
-			return remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "yes"}
+			return remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "yes"}
 		}},
 		{"key", "/api/remote/key", "handleKey", "Awaiting", func(s swSession) any {
-			return remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: "1"}
+			return remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: "1"}
 		}},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
@@ -1743,7 +1743,7 @@ func TestRemoteEpisodeCheckedUnderTheLock(t *testing.T) {
 			first := make(chan int, 1)
 			go func() {
 				first <- remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-					remoteSendReq{Name: "b", Episode: remoteEpisode(b), Text: "first"}).Code
+					remoteSendReq{Name: "b", Episode: webRemoteEpisode(b), Text: "first"}).Code
 			}()
 			if got := <-typing; got != "first" {
 				t.Fatalf("typing %q, want first", got)
@@ -1833,7 +1833,7 @@ func TestRemoteSendVimAndReplaceSafety(t *testing.T) {
 		ft.screens["%1"] = tc.screen
 		ft.clearScreen = tc.clearScreen
 		rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-			remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "go", Replace: tc.replace})
+			remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "go", Replace: tc.replace})
 		if rec.Code != tc.status || (tc.code != "" && remoteCode(t, rec) != tc.code) {
 			t.Errorf("%s: got %d %s, want %d %s", tc.what, rec.Code, rec.Body, tc.status, tc.code)
 		}
@@ -1862,7 +1862,7 @@ func TestRemoteAnsweredEpisodeIsNotAnsweredTwice(t *testing.T) {
 		ft.screens["%1"] = idleScreen("")
 		send := func(sess swSession) *httptest.ResponseRecorder {
 			return remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-				remoteSendReq{Name: "a", Episode: remoteEpisode(sess), Text: "go"})
+				remoteSendReq{Name: "a", Episode: webRemoteEpisode(sess), Text: "go"})
 		}
 		if rec := send(s); rec.Code != http.StatusOK {
 			t.Fatalf("first send: %d %s", rec.Code, rec.Body)
@@ -1893,7 +1893,7 @@ func TestRemoteAnsweredEpisodeIsNotAnsweredTwice(t *testing.T) {
 		var want []string
 		for _, k := range keys {
 			rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken,
-				remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: k})
+				remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: k})
 			if rec.Code != http.StatusOK {
 				t.Errorf("%s: got %d %s, want 200", k, rec.Code, rec.Body)
 			}
@@ -1908,11 +1908,11 @@ func TestRemoteAnsweredEpisodeIsNotAnsweredTwice(t *testing.T) {
 		_, ft, h := newTestRemote(t, testFleet(s), nil)
 		ft.screens["%1"] = idleScreen("")
 		if rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken,
-			remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: "1"}); rec.Code != http.StatusOK {
+			remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: "1"}); rec.Code != http.StatusOK {
 			t.Fatalf("key: %d %s", rec.Code, rec.Body)
 		}
 		if rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-			remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "go"}); rec.Code != http.StatusOK {
+			remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "go"}); rec.Code != http.StatusOK {
 			t.Fatalf("send after a key in the same episode: %d %s, want 200", rec.Code, rec.Body)
 		}
 	})
@@ -1969,7 +1969,7 @@ func TestRemoteKeyDropsSuggestions(t *testing.T) {
 			ft.set(func(f *fakeRemoteTmux) { f.failKeys = map[string]bool{tc.key: true} })
 		}
 		rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken,
-			remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: tc.key})
+			remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: tc.key})
 		if rec.Code != tc.code {
 			t.Fatalf("%s: key: got %d %s, want %d", tc.what, rec.Code, rec.Body, tc.code)
 		}
@@ -2000,7 +2000,7 @@ func TestRemoteSendToBusySession(t *testing.T) {
 	_, ft, h := newTestRemote(t, testFleet(s), nil)
 	ft.screens["%1"] = idleScreen("")
 	rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-		remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "also check the docs"})
+		remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "also check the docs"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("got %d %s, want 200", rec.Code, rec.Body)
 	}
@@ -2020,7 +2020,7 @@ func TestRemoteMultiQuestionDialogKeys(t *testing.T) {
 	ft.screens["%1"] = dialogScreen()
 	for _, k := range []string{"1", "2", "Enter"} {
 		rec := remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken,
-			remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: k})
+			remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: k})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: got %d %s, want 200 (same episode, next question)", k, rec.Code, rec.Body)
 		}
@@ -2041,7 +2041,7 @@ func TestRemoteRetryAfterFailure(t *testing.T) {
 		ft.screens["%1"] = dialogScreen()
 		press := func() *httptest.ResponseRecorder {
 			return remoteDo(t, h, "POST", "/api/remote/key", testRemoteToken,
-				remoteKeyReq{Name: "a", Episode: remoteEpisode(s), Key: "1"})
+				remoteKeyReq{Name: "a", Episode: webRemoteEpisode(s), Key: "1"})
 		}
 		ft.set(func(f *fakeRemoteTmux) { f.failKeys = map[string]bool{"*": true} })
 		if rec := press(); rec.Code != http.StatusBadGateway || remoteCode(t, rec) != "tmux" {
@@ -2061,7 +2061,7 @@ func TestRemoteRetryAfterFailure(t *testing.T) {
 		ft.screens["%1"] = idleScreen("")
 		send := func() *httptest.ResponseRecorder {
 			return remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-				remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "go"})
+				remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "go"})
 		}
 		ft.set(func(f *fakeRemoteTmux) { f.failType = true })
 		if rec := send(); rec.Code != http.StatusBadGateway || remoteCode(t, rec) != "partial" {
@@ -2098,7 +2098,7 @@ func TestRemoteSendDismissedIntoAnUnusablePrompt(t *testing.T) {
 		ft.screens["%1"] = dialogScreen()
 		ft.escapeScreen = tc.screen
 		rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-			remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "use postgres", Escape: true, Replace: true})
+			remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "use postgres", Escape: true, Replace: true})
 		if rec.Code != http.StatusConflict || remoteCode(t, rec) != tc.code {
 			t.Errorf("%s: got %d %s, want 409 %s", tc.what, rec.Code, rec.Body, tc.code)
 			continue
@@ -2124,7 +2124,7 @@ func TestRemoteQueuePrunesAnswered(t *testing.T) {
 	ft.screens["%1"] = idleScreen("")
 	send := func() *httptest.ResponseRecorder {
 		return remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-			remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "go"})
+			remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "go"})
 	}
 	if rec := send(); rec.Code != http.StatusOK {
 		t.Fatalf("first send: %d %s", rec.Code, rec.Body)
@@ -2303,7 +2303,7 @@ func TestRemoteSendIntoAwaitingDialog(t *testing.T) {
 	_, ft, h := newTestRemote(t, testFleet(s), nil)
 	ft.screens["%1"] = dialogScreen()
 	rec := remoteDo(t, h, "POST", "/api/remote/send", testRemoteToken,
-		remoteSendReq{Name: "a", Episode: remoteEpisode(s), Text: "yes", Escape: false})
+		remoteSendReq{Name: "a", Episode: webRemoteEpisode(s), Text: "yes", Escape: false})
 	if rec.Code != http.StatusConflict || remoteCode(t, rec) != "dialog" {
 		t.Fatalf("got %d %s, want 409 dialog", rec.Code, rec.Body)
 	}

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -51,6 +52,8 @@ type Config struct {
 	Teardown    TeardownConfig    `yaml:"teardown"`
 	Defer       DeferConfig       `yaml:"defer"`
 	Web         WebConfig         `yaml:"web"`
+	Remote      RemoteConfig      `yaml:"remote"`
+	Claude      ClaudeConfig      `yaml:"claude"`
 }
 
 // HeadConfig picks which context rows the status pane draws under its state and
@@ -255,9 +258,33 @@ type WebConfig struct {
 	// Replies are the canned answers the remote offers when a session is
 	// waiting at its prompt (not in a dialog),
 	// next to the suggested replies from the summary model (Haiku by
-	// default), in order. Empty keeps defaultRemoteReplies.
+	// default), in order. Empty keeps defaultWebReplies.
 	// Each is one line: no newlines or tabs.
 	Replies []string `yaml:"replies"`
+}
+
+// remoteTokenKey is the env-file key holding the shared secret for the /remote/
+// routes. Like the API key it lives in the env file, never in config.yml.
+const remoteTokenKey = "CLAUDEMUX_REMOTE_TOKEN"
+
+// remoteReplyMaxRunes caps one fixed reply: the glasses display is tiny.
+const remoteReplyMaxRunes = 80
+
+// RemoteConfig is the Even G2 / R1 ring remote (the /remote/ routes on the web
+// server). Enabled is off by default; turning it on without a token or without
+// web.listen is not a load error, the lobby status line reports it. Replies are
+// the fixed free-text answers the glasses can send; a YAML list REPLACES the
+// defaults. Suggest turns on the suggested-reply row.
+type RemoteConfig struct {
+	Enabled bool     `yaml:"enabled"`
+	Replies []string `yaml:"replies"`
+	Suggest bool     `yaml:"suggest"`
+}
+
+// remoteToken returns the remote's shared secret: the process environment wins,
+// then the env file, as configValue does for every other secret.
+func remoteToken(cfg Config) string {
+	return strings.TrimSpace(configValue(cfg.Summary.APIKeyFile, remoteTokenKey))
 }
 
 func defaultConfig() Config {
@@ -279,6 +306,10 @@ func defaultConfig() Config {
 		},
 		Web: WebConfig{
 			HeadlineInterval: Duration{2 * time.Minute},
+		},
+		Remote: RemoteConfig{
+			Suggest: true,
+			Replies: []string{"Yes, go ahead", "Continue", "No, stop and wait for me"},
 		},
 	}
 }
@@ -348,6 +379,9 @@ func loadConfig() (Config, error) {
 
 	if err := cfg.validate(); err != nil {
 		return defaultConfig(), fmt.Errorf("%s: %w", path, err)
+	}
+	if err := cfg.Claude.Validate(); err != nil {
+		return defaultConfig(), fmt.Errorf("%s: claude: %w", path, err)
 	}
 	resolveAPIKeyFile(&cfg, dir)
 	resolveProjectDirs(&cfg)
@@ -445,19 +479,29 @@ func (c Config) validate() error {
 	if _, _, err := parseWebListen(c.Web.Listen); err != nil {
 		return err
 	}
-	if len(c.Web.Replies) > remoteMaxReplies {
-		return fmt.Errorf("web.replies has %d entries: at most %d fit on the remote's reply row", len(c.Web.Replies), remoteMaxReplies)
+	if len(c.Web.Replies) > webMaxReplies {
+		return fmt.Errorf("web.replies has %d entries: at most %d fit on the remote's reply row", len(c.Web.Replies), webMaxReplies)
 	}
 	for i, r := range c.Web.Replies {
 		t := strings.TrimSpace(r)
-		if n := len([]rune(t)); n == 0 || n > remoteReplyMaxRunes {
-			return fmt.Errorf("web.replies[%d] is %q: each reply must be 1-%d characters", i, r, remoteReplyMaxRunes)
+		if n := len([]rune(t)); n == 0 || n > webReplyMaxRunes {
+			return fmt.Errorf("web.replies[%d] is %q: each reply must be 1-%d characters", i, r, webReplyMaxRunes)
 		}
 		if strings.ContainsAny(t, "\n\t") {
 			return fmt.Errorf("web.replies[%d] is %q: a reply must be one line, with no newlines or tabs", i, r)
 		}
 		if hasControlRunes(t) {
 			return fmt.Errorf("web.replies[%d] is %q: a reply must not contain control characters", i, r)
+		}
+	}
+	for i, r := range c.Remote.Replies {
+		if n := utf8.RuneCountInString(r); n == 0 || n > remoteReplyMaxRunes {
+			return fmt.Errorf("remote.replies[%d] is %d characters: each reply must be 1 to %d characters",
+				i, n, remoteReplyMaxRunes)
+		}
+		// The same rune test the sender applies before typing a reply.
+		if unsafeNudgeLabel(r, false) {
+			return fmt.Errorf("remote.replies[%d] contains a control or format character: a reply is typed into a live session as written", i)
 		}
 	}
 	return nil

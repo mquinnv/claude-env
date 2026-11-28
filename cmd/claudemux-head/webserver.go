@@ -40,17 +40,21 @@ const (
 )
 
 // webHandler is webHandlerWith with no extra routes.
-func webHandler(f *webFleet, allow webAllow) http.Handler {
-	return webHandlerWith(f, allow, nil)
+func webHandler(f *webFleet, allow webAllow, remote *remoteHub) http.Handler {
+	return webHandlerWith(f, allow, remote, nil)
 }
 
-// webHandlerWith routes the page and /api/fleet, plus any extra routes (the
-// phone remote, webremote.go), all on one mux behind the same guard. Method
-// patterns make the mux answer 405 for a POST to a known path and 404 for
-// everything else; "/{$}" matches the root only, so "/index.html" is not
-// quietly the page. allow is the tailnet's MagicDNS suffix and this node's
-// own short name (weblisten.go); see webGuard.
-func webHandlerWith(f *webFleet, allow webAllow, extra func(*http.ServeMux)) http.Handler {
+// webHandlerWith routes the page and /api/fleet, the glasses' /remote/
+// routes, and any extra routes (the phone remote, webremote.go), all on one
+// mux behind the same guard. Method patterns make the mux answer 405 for a
+// POST to a known path and 404 for everything else; "/{$}" matches the root
+// only, so "/index.html" is not quietly the page. allow is the tailnet's
+// MagicDNS suffix and this node's own short name (weblisten.go); see
+// webGuard. remote is the glasses' hub (remoteroutes.go); nil leaves /remote/
+// unrouted, so every path under it is a plain 404. The phone's exact
+// "GET /remote" is a different pattern from the glasses' "/remote/" subtree,
+// so the two never shadow each other.
+func webHandlerWith(f *webFleet, allow webAllow, remote *remoteHub, extra func(*http.ServeMux)) http.Handler {
 	page := renderWebPage(f.title)
 	mux := http.NewServeMux()
 	if extra != nil {
@@ -79,6 +83,9 @@ func webHandlerWith(f *webFleet, allow webAllow, extra func(*http.ServeMux)) htt
 		}
 		_, _ = w.Write(body)
 	})
+	if remote != nil {
+		mux.Handle("/remote/", remoteHandler(remote))
+	}
 	return webRecover(webGuard(mux, allow))
 }
 
@@ -266,6 +273,11 @@ type swWeb struct {
 	fleet  *webFleet
 	worker *webHeadlineWorker
 	server *webServer
+	// remote is the glasses' hub, nil unless remote.enabled and a token is
+	// set; remoteErr says why it is off when it was asked for, for the
+	// status line.
+	remote    *remoteHub
+	remoteErr string
 }
 
 // startSwitchboardWeb reads web.listen and stands the page up. nil, nil
@@ -274,9 +286,14 @@ type swWeb struct {
 // tailnet's MagicDNS suffix and this node's own short name for webGuard's
 // host check (weblisten.go); its own failure is not fatal to the page —
 // the guard just falls back to IP literals and localhost, same as a node
-// with no tailscale at all.
+// with no tailscale at all. remote.enabled adds the glasses' routes when
+// CLAUDEMUX_REMOTE_TOKEN is set; without the token the page still starts
+// and remoteErr says why the remote did not.
 func startSwitchboardWeb(cfg Config, tailscaleIP func() (string, error), statusAllow func() (webAllow, error)) (*swWeb, error) {
 	l, on, err := parseWebListen(cfg.Web.Listen)
+	if err == nil && !on && cfg.Remote.Enabled {
+		return nil, errors.New("remote.enabled needs web.listen")
+	}
 	if err != nil || !on {
 		return nil, err
 	}
@@ -294,27 +311,36 @@ func startSwitchboardWeb(cfg Config, tailscaleIP func() (string, error), statusA
 		fleet.title = t
 	}
 	fleet.privacy = newWebPrivacy(cfg.Web.HidePrivateOrgs)
-	summarizer := newSummarizer(cfg.Summary)
+	sum := newSummarizer(cfg.Summary)
+	var hub *remoteHub
+	remoteErr := ""
+	if cfg.Remote.Enabled {
+		if token := remoteToken(cfg); token != "" {
+			hub = newRemoteHub(fleet, cfg.Remote, token, sum)
+		} else {
+			remoteErr = "remote: " + remoteTokenKey + " is not set"
+		}
+	}
 	var extra func(*http.ServeMux)
 	if cfg.Web.Control {
 		// register logs tokenErr; passing it through is enough here.
-		token, tokenErr := remoteToken(cfg)
+		token, tokenErr := webRemoteToken(cfg)
 		// A nil *Summarizer must stay a nil interface, or the remote would
 		// think suggestions are on and call through a nil client.
 		var gen remoteSuggester
-		if summarizer != nil {
-			gen = summarizer
+		if sum != nil {
+			gen = sum
 		}
 		remote := newWebRemote(fleet, cfg, token, gen)
 		extra = func(mux *http.ServeMux) { remote.register(mux, tokenErr) }
 	}
-	server, err := startWebServer(addr, webHandlerWith(fleet, allow, extra))
+	server, err := startWebServer(addr, webHandlerWith(fleet, allow, hub, extra))
 	if err != nil {
 		return nil, err
 	}
 	fleet.privacy.start()
-	worker := startHeadlineWorker(fleet, summarizer, cfg.Web.HeadlineInterval.Duration)
-	return &swWeb{fleet: fleet, worker: worker, server: server}, nil
+	worker := startHeadlineWorker(fleet, sum, cfg.Web.HeadlineInterval.Duration)
+	return &swWeb{fleet: fleet, worker: worker, server: server, remote: hub, remoteErr: remoteErr}, nil
 }
 
 func (w *swWeb) addr() string {

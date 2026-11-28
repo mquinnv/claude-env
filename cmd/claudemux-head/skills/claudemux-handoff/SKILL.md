@@ -29,12 +29,12 @@ A subagent inherits this session's cwd, hooks, CLAUDE.md, memory scope and workt
    - `-d`: detached. It prints the tmux session name and returns, so the user stays here.
    - `-w`: mark the session as wanting a worktree. It creates one, named after the task, when your brief arrives as its first prompt. Drop `-w` if the directory is not a git repo.
    - Don't use `-N <name>`. It exists so the switchboard's reboot restore can bring a session back under its old name, and a task name shows up there as a strange project name.
-2. **Discover:** if another session in that directory is already running, call `ListAgents` once *before* launching, so you can tell the new `-2` sibling from it. After launching, call `ListAgents` once. The peer's agent name need not match the tmux name. It is the project's configured name, or Claude's default for the directory (e.g. `phenix-k3`), and it appears within seconds. Take the row whose `[ref]` is new. If the peer is missing, run `tmux capture-pane -p -t <tmux-name>:` (the trailing colon makes tmux read it as a session name, not a window in your own session), then list once more:
+2. **Discover:** the peer's agent name is the tmux session name that `claudemux -n -d` printed, because claudemux names the Claude session after its tmux session. After launching, call `ListAgents` once to confirm that name's row is up; it appears within seconds. If the name shows twice (a claude started outside claudemux can get an auto name like `phenix-2`), address the new row's ` [ref]`. If the peer is missing, run `tmux capture-pane -p -t <tmux-name>:` (the trailing colon makes tmux read it as a session name, not a window in your own session), then list once more:
    - **Folder trust:** in a directory Claude has never opened, the peer sits on the "trust this folder" prompt and won't be listed until it is answered. Tell the user to answer it in that pane. Don't answer it yourself with `tmux send-keys`; trusting a folder is the user's decision.
    - **1Password:** a desktop prompt the user must approve.
 
    If it still isn't there, tell the user. Never loop.
-3. **Brief:** `SendMessage` with `to:` the bare agent name (add its ` [ref]` only if the listing shows duplicate names), `notify_when_idle: true`, and the brief below.
+3. **Brief:** `SendMessage` with `to:` the tmux name, `notify_when_idle: true`, and the brief below.
 4. **Defer:** once the brief is sent, if this session has nothing to do until the peer reports, mark it deferred so the conductor skips it while it waits:
    ```bash
    claudemux-head defer --wait-on <tmux-name> --reason "waiting on <tmux-name>: <goal in a few words>"
@@ -50,7 +50,7 @@ Write it with these parts, in order. The first line is a one-sentence summary, b
 3. **Root cause**, if known, or your best hypothesis labeled as one.
 4. **Reference files in other repos**, as absolute paths marked **read-only**.
 5. **Scope limits**, e.g. "draft PR only, no merge, no deploy", and any action the user denied in this session.
-6. **Report back**: what to return (PR link, root cause, follow-ups for this repo, and anything a later stage kept here will need, such as an image tag), and "reply to this message with SendMessage". The idle notice only says the peer stopped, not what it found.
+6. **Report back**: what to return (PR link, root cause, follow-ups for this repo, and anything a later stage kept here will need, such as an image tag), and "reply with `SendMessage` to `<this session's tmux name>`, not to the sender address this message arrived from, because that address dies with the process. If that name is not in `ListAgents` (this session was started outside claudemux, or before this naming change, so its Claude name differs), reply to the sender address the message came from". Get the name with `tmux display-message -p -t "$TMUX_PANE" '#S'` and write it into the brief. The idle notice only says the peer stopped, not what it found.
 7. "Follow this directory's CLAUDE.md and runbooks before acting."
 
 ## Caveats
@@ -63,7 +63,7 @@ Write it with these parts, in order. The first line is a one-sentence summary, b
 ## Afterwards, tell the user
 
 - The tmux session, to jump there: `tmux switch-client -t <tmux-name>`
-- The peer's agent name, and a one-line summary of the brief
+- The peer's name (its tmux name), and a one-line summary of the brief
 - Any approval the peer is waiting on
 - That this session is deferred: a conducting lobby carries them out of it to the next waiting session (that is the point), and its row stays one `Enter` away in the lobby
 

@@ -56,6 +56,12 @@ func (m model) sessionRecordFor(now time.Time) sessionRecord {
 		State:     statePublishValue(m.state),
 		Topic:     m.summary.Topic,
 		LastSeen:  now.Unix(),
+		// The head's own account (multi mode only; "" in single mode). It
+		// stands in when the session's @claudemux_account is empty: a pane
+		// launched before accounts existed has no option, but its env (no
+		// CLAUDE_CONFIG_DIR) still says it runs on ~/.claude. writeRecordCmd
+		// lets a non-empty tmux value win.
+		Account: m.account,
 	}
 	// Until this head lands a summary, keep the topic it inherited: writing
 	// "" would erase the only copy, and the next restart would start blank.
@@ -132,19 +138,25 @@ func claudeProjectDirName(absPath string) string {
 	return string(b)
 }
 
-// parseSessionNamePath splits "#{session_name}\t#{session_path}\t#{@claudemux_parent}"
-// output. The parent is optional: empty when the option is unset, and absent
-// from older two-field output.
-func parseSessionNamePath(out string) (name, path, parent string, ok bool) {
+// accountOption is the tmux session option the launcher sets to the claude
+// account the session runs on.
+const accountOption = "@claudemux_account"
+
+// parseSessionNamePath splits
+// "#{session_name}\t#{session_path}\t#{@claudemux_parent}\t#{@claudemux_account}"
+// output. Parent and account are optional: empty when the option is unset, and
+// absent from older output.
+func parseSessionNamePath(out string) (name, path, parent, account string, ok bool) {
 	name, rest, found := strings.Cut(strings.TrimRight(out, "\n"), "\t")
 	if !found || name == "" {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	path, parent, _ = strings.Cut(rest, "\t")
+	path, rest, _ = strings.Cut(rest, "\t")
 	if path == "" {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	return name, path, parent, true
+	parent, account, _ = strings.Cut(rest, "\t")
+	return name, path, parent, account, true
 }
 
 // writeRecordCmd resolves this pane's session name and launch dir and writes
@@ -155,18 +167,32 @@ func writeRecordCmd(selfPane, dir string, r sessionRecord) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(ctx, "tmux", "display-message", "-p", "-t", selfPane,
-			"#{session_name}\t#{session_path}\t#{"+parentOption+"}").Output()
+			"#{session_name}\t#{session_path}\t#{"+parentOption+"}\t#{"+accountOption+"}").Output()
 		if err != nil {
 			return nil
 		}
-		name, path, parent, ok := parseSessionNamePath(string(out))
+		r, ok := mergeTmuxRecord(r, string(out))
 		if !ok {
 			return nil
 		}
-		r.SessionName, r.LaunchDir, r.Parent = name, path, parent
 		if writeSessionRecord(dir, r) != nil {
 			return nil
 		}
-		return recordWrittenMsg{name: name}
+		return recordWrittenMsg{name: r.SessionName}
 	}
+}
+
+// mergeTmuxRecord fills r's tmux-derived fields from writeRecordCmd's
+// display-message output. An empty @claudemux_account keeps r.Account (the
+// head's own, see sessionRecordFor) rather than erasing it.
+func mergeTmuxRecord(r sessionRecord, out string) (sessionRecord, bool) {
+	name, path, parent, account, ok := parseSessionNamePath(out)
+	if !ok {
+		return r, false
+	}
+	r.SessionName, r.LaunchDir, r.Parent = name, path, parent
+	if account != "" {
+		r.Account = account
+	}
+	return r, true
 }

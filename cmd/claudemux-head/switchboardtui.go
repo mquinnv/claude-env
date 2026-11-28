@@ -1650,15 +1650,34 @@ func swMetersLine(m swModel, now time.Time) string {
 	for _, n := range names {
 		nameW = max(nameW, lipgloss.Width(n))
 	}
-	lines := make([]string, 0, len(names))
-	for _, n := range names {
-		badge := swPad(accountBadge(n, accountColor(m.claude, n)), nameW+1)
+	lines := make([]string, len(names))
+	badges := make([]string, len(names))
+	var builds []func(int) gaugeSet
+	var rows []int // index into lines for each build
+	for i, n := range names {
+		badges[i] = swPad(accountBadge(n, accountColor(m.claude, n)), nameW+1)
 		a := m.meters(n)
 		if !a.rateOK {
-			lines = append(lines, swUnavailableMetersLine(badge, m.width))
+			lines[i] = swUnavailableMetersLine(badges[i], m.width)
 			continue
 		}
-		lines = append(lines, swAccountMetersLine(*a, badge, m.width, now))
+		if m.width <= 0 {
+			lines[i] = swAccountMetersLine(*a, badges[i], m.width, now)
+			continue
+		}
+		builds = append(builds, func(barW int) gaugeSet {
+			return creditGauges(a.rateLimits, a.modelWindows, a.pctSamples, now, barW, a.credits)
+		})
+		rows = append(rows, i)
+	}
+	// The available rows are fitted together so their gauges line up in
+	// columns (every badge is padded to nameW+1, so all get the same room).
+	if len(builds) > 0 {
+		avail := max(1, m.width-2-(nameW+1))
+		for j, l := range fitAlignedGaugeLines(builds, avail) {
+			i := rows[j]
+			lines[i] = statusbarStyle.Width(m.width).Render(clipLine(" "+badges[i]+l+" ", m.width))
+		}
 	}
 	return strings.Join(lines, "\n")
 }

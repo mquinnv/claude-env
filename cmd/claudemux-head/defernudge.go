@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -145,11 +146,31 @@ func vimNotInsert(tail []string) bool {
 	return false
 }
 
-// isRuleLine reports whether line is a horizontal rule: only "─" cells, and
-// enough of them that it is a box edge rather than a stray dash in prose.
+// isRuleLine reports whether line is a horizontal rule: a run of at least 10
+// "─" cells, so it is a box edge rather than a stray dash in prose. The rule
+// may end in a label, as claude draws a named session's input box:
+// "──────── Digital Lead Screener ─". The label sits between single spaces,
+// holds no "─" of its own, and is followed by at least one more "─", so prose
+// that merely starts with a dash run ("────── see above") is not a rule.
 func isRuleLine(line string) bool {
 	line = strings.TrimSpace(line)
-	return strings.Count(line, "─") >= 10 && strings.Trim(line, "─") == ""
+	rest := strings.TrimLeft(line, "─")
+	if utf8.RuneCountInString(line)-utf8.RuneCountInString(rest) < 10 {
+		return false
+	}
+	if rest == "" {
+		return true
+	}
+	label, ok := strings.CutPrefix(rest, " ")
+	if !ok {
+		return false
+	}
+	label = strings.TrimRight(label, "─")
+	if label == rest[1:] { // no closing "─" run
+		return false
+	}
+	label, ok = strings.CutSuffix(label, " ")
+	return ok && strings.TrimSpace(label) != "" && !strings.Contains(label, "─")
 }
 
 // deferNudgeText is what gets typed into a session whose blocker has cleared.

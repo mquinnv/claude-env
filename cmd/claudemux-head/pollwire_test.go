@@ -37,7 +37,9 @@ func TestApplyHeadPollSuccess(t *testing.T) {
 }
 
 // A failed batched exec is a failed tmux read: nothing is marked valid, so
-// Update keeps every last value.
+// Update keeps the last conduct heartbeat, defer mark, session name and
+// lineage, and marks the fleet unknown (which judgeBlocker never takes as
+// evidence).
 func TestApplyHeadPollFailure(t *testing.T) {
 	pollHarness(t)
 	runSnapshotTmux = func(context.Context) (string, error) { return "", errors.New("tmux wedged") }

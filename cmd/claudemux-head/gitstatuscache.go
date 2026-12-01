@@ -45,8 +45,7 @@ func gitStatusCachePath(dir string) string {
 	if base == "" {
 		return ""
 	}
-	// Clean the dir so trailing-slash spellings share an entry. An already-clean
-	// path hashes as before, so this needs no gitStatusFormatVersion bump.
+	// Clean the dir so trailing-slash spellings share an entry.
 	sum := sha256.Sum256([]byte(gitStatusFormatVersion + "\x00" + filepath.Clean(dir)))
 	return filepath.Join(base, "git-"+hex.EncodeToString(sum[:8])+".json")
 }

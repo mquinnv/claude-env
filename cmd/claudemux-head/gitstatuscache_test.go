@@ -123,7 +123,7 @@ func TestMainDirtyProbeIgnoresSharedAnswersOlderThanItsBaseline(t *testing.T) {
 	if gitStatusCachePath(repo) == "" {
 		t.Fatal("no cache path: the test needs sharing on")
 	}
-	writeGitStatusEntry(t, repo, baselineAt.Add(-time.Second), baseline+"\\n?? stale.txt")
+	writeGitStatusEntry(t, repo, baselineAt.Add(-time.Second), baseline+"\n?? stale.txt")
 	if msg := mainDirtyProbeCmd(repo, baseline, baselineAt)().(mainDirtyMsg); msg.dirtied {
 		t.Error("probe used a shared answer from before its baseline and reported dirt")
 	}

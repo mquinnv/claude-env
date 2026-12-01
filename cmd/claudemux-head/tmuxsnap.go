@@ -30,8 +30,9 @@ import (
 // head reads that file and derives its own answers from it. The kernel drops
 // the lock when the poller exits for any reason, and the next head to tick
 // takes over. A head that finds the snapshot too old — the poller is wedged —
-// runs the same single exec itself, so the worst case is one exec per head per
-// tick instead of six, and the steady state is one per server.
+// runs the same single exec itself, so there is at most one exec per head per
+// tick instead of six, apart from the leader's fresh re-read on a tick whose
+// exec overlaps its own defer write; the steady state is one per server.
 // TestPollExecBench (tmuxsnap_bench_test.go) re-measures the old poll against
 // the batched one on a private tmux server.
 //
@@ -43,16 +44,16 @@ import (
 // for untargeted commands.
 
 // snapshotMaxAge is how old a shared snapshot may be before a head stops
-// trusting it and polls tmux itself. The sum below must stay under
-// conductStaleAfter (today ~0.5s of headroom;
-// TestSnapshotMaxAgeLeavesConductHeadroom pins it): the snapshot carries the
-// lobby's conduct heartbeat, and the oldest heartbeat a follower can render is the sum of three terms: the
-// snapshot's age (up to snapshotMaxAge); up to ~2s from the lobby's write
-// cadence and the heartbeat's whole-second stamp; and up to ~1s more because
-// the head keeps the value until its next poll and re-judges it against the
-// clock at render time. A snapshot old enough to push that sum past
-// conductStaleAfter would blink the conduct chip off and drop space on a
-// loaded machine. It also bounds how long a stalled poller can go unnoticed: a
+// trusting it and polls tmux itself. The snapshot carries the lobby's conduct
+// heartbeat, and the oldest heartbeat a follower can render is the sum of
+// three terms: the snapshot's age (up to snapshotMaxAge); up to ~2s from the
+// lobby's write cadence and the heartbeat's whole-second stamp; and up to ~1s
+// more because the head keeps the value until its next poll and re-judges it
+// against the clock at render time. That sum must stay under
+// conductStaleAfter, today with ~0.5s of headroom
+// (TestSnapshotMaxAgeLeavesConductHeadroom pins it). A snapshot old enough to
+// push it past conductStaleAfter would blink the conduct chip off and drop
+// space on a loaded machine. It also bounds how long a stalled poller can go unnoticed: a
 // leader whose poll has stopped running altogether (its process stopped, or
 // its tick loop stalled) keeps its lock without ever counting a failure, and
 // followers fall back to their own exec once its last snapshot is this old.
@@ -81,9 +82,9 @@ const (
 // snapPaneFormat is one row per pane on the server: enough to rebuild a
 // session-scoped listPanes listing for any head, plus the session name its
 // lineage needs and the defer mark its poll reads. The path is last because it
-// is the only field this tool writes that may contain a tab
-// (sanitizeDeferReason flattens tabs in the defer reason to spaces); SplitN
-// keeps any tabs in it.
+// is the one field that may contain a tab; the free text this tool writes into
+// the row (the defer reason) has its tabs flattened by sanitizeDeferReason.
+// SplitN keeps any tabs in the path.
 func snapPaneFormat() string {
 	return snapTagPane + "#{pane_id}\t#{session_id}\t#{session_name}\t#{pane_dead}\t#{window_id}\t#{pane_current_command}\t" +
 		deferMarkFormat() + "\t#{pane_current_path}"
@@ -186,10 +187,10 @@ func (p parsedSnapshot) self(selfPane, preferSession string) (snapPane, bool) {
 
 // tmuxSessionID returns the id of the session this process was started in, as
 // tmux formats it ("$3"), from $TMUX ("socket,pid,N", where N is that
-// session's numeric id). "" when $TMUX carries no session field. The id is
-// fixed when the pane is spawned, so after join-pane or move-window it can
-// name a session the pane is no longer in; self() then falls back to the
-// first row.
+// session's numeric id). "" when $TMUX has no usable (numeric) session field.
+// The id is fixed when the pane is spawned, so after join-pane or move-window
+// it can name a session the pane is no longer in; self() then falls back to
+// the first row.
 func tmuxSessionID(tmuxEnv string) string {
 	f := strings.SplitN(tmuxEnv, ",", 3)
 	if len(f) < 3 || f[2] == "" {
@@ -216,8 +217,8 @@ func (p parsedSnapshot) paneListing(me snapPane) string {
 
 // headPoll is everything one head's poll reads from tmux, derived from a
 // snapshot. ok is false only when the head is outside tmux, when the batched
-// exec failed, or when this head's row was missing from the read it answered
-// from; applyHeadPoll then marks every field as a failed read (see
+// exec failed, or when this head's row was missing or had no session name in
+// the read it answered from (see forPane); applyHeadPoll then marks every field as a failed read (see
 // dataMsg.conductMissed).
 type headPoll struct {
 	listing     string
@@ -261,8 +262,10 @@ func (p parsedSnapshot) forPane(selfPane, preferSession string) headPoll {
 // snapshot it reads may predate the write by up to snapshotMaxAge, and it
 // keeps what it read until its next poll.
 //
-// Only the defer mark needs this guard: this process never writes the options
-// the fleet and lineage rows carry.
+// Only the defer mark needs this guard. The head does publish its own state,
+// defer, emoji and name, which the fleet and lineage rows carry, but it never
+// reads its own values back from them: it takes its defer from the mark, and
+// judgeBlocker reads the blocker's row, not this head's.
 var lastLocalTmuxWrite atomic.Int64
 
 // noteTmuxWrite records a local write; call it after the write returns.
@@ -467,8 +470,8 @@ func snapshotUsable(s tmuxSnapshot, now time.Time, lastWrite int64) bool {
 // published (it is valid for every other head), but this head is answered
 // from a fresh read of its own, as a follower on a stale snapshot would be,
 // rather than flash the old mark or report a failed read. The fresh exec
-// starts after the write, so its mark is current; it happens only on the tick
-// right after a local write.
+// starts after the write, so its mark is current; it happens only on a tick
+// whose exec overlaps a local write.
 func sharedPoll(ctx context.Context, selfPane string) headPoll {
 	dir, key := snapshotDir(), snapshotKey()
 	session := tmuxSessionID(os.Getenv("TMUX"))

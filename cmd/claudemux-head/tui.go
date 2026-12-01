@@ -1231,37 +1231,34 @@ func (m model) pollData() tea.Cmd {
 		}
 		newEvents, _ := reader.Tail()
 		rl, rlErr := readRateLimits(rlPath)
-		// The lobby's conduct-mode heartbeat, read on the same beat as
-		// everything else. Only inside tmux (selfPane set); a failed or absent
-		// read is "" and the chip simply stays off.
-		conductRaw := ""
-		mark, markOK := deferMark{}, false
-		fleet, fleetOK := []fleetRow(nil), false
-		sessionName, lineage, lineageOK := "", []crumb(nil), false
-		if hp.ok {
-			conductRaw = hp.conduct
-			mark, markOK = hp.mark, true
-			sessionName, lineage, lineageOK = hp.sessionName, hp.lineage, true
-			fleet, fleetOK = hp.fleet, true
-		}
-		return dataMsg{
+		msg := dataMsg{
 			time:         time.Now(),
 			activeJSONL:  activeJSONL,
 			newEvents:    newEvents,
 			rateLimits:   rl,
 			rateLimitErr: rlErr,
-			conductRaw:   conductRaw,
-			deferMark:    mark,
-			deferMarkOK:  markOK,
-			fleet:        fleet,
-			fleetOK:      fleetOK,
 			claudePane:   claudePane,
 			unmapped:     claudeUnmapped,
-			sessionName:  sessionName,
-			lineage:      lineage,
-			lineageOK:    lineageOK,
 		}
+		applyHeadPoll(hp, &msg)
+		return msg
 	}
+}
+
+// applyHeadPoll copies the shared tmux read into msg: the lobby's conduct
+// heartbeat, this session's defer mark, its lineage and the fleet. A failed
+// read (outside tmux, the batched exec failed, or this head's row was
+// missing) leaves every *OK flag false and sets conductMissed, so Update keeps
+// the last values and judgeBlocker never takes the miss as evidence.
+func applyHeadPoll(hp headPoll, msg *dataMsg) {
+	if !hp.ok {
+		msg.conductMissed = true
+		return
+	}
+	msg.conductRaw = hp.conduct
+	msg.deferMark, msg.deferMarkOK = hp.mark, true
+	msg.sessionName, msg.lineage, msg.lineageOK = hp.sessionName, hp.lineage, true
+	msg.fleet, msg.fleetOK = hp.fleet, true
 }
 
 type dataMsg struct {
@@ -1270,16 +1267,21 @@ type dataMsg struct {
 	newEvents    []Event
 	rateLimits   RateLimits
 	rateLimitErr error
-	conductRaw   string     // raw @claudemux_conducting value, "" when unset/unreadable
-	deferMark    deferMark  // this session's defer, valid when deferMarkOK
-	deferMarkOK  bool       // the mark read succeeded; false keeps the last mark
-	fleet        []fleetRow // every session, for judging a defer's blocker
-	fleetOK      bool       // the listing succeeded; false is never "blocker gone"
-	claudePane   string     // the claude pane this poll bound to, "" when none was seen
-	unmapped     bool       // a claude pane was seen, and the hook has written no map for it
-	sessionName  string     // this head's tmux session, valid when lineageOK
-	lineage      []crumb    // handoff ancestors, root first, valid when lineageOK
-	lineageOK    bool       // the lineage read succeeded; false keeps the last chain
+	conductRaw   string // raw @claudemux_conducting value ("" when unset), valid unless conductMissed
+	// conductMissed: the conduct read failed; true keeps the last value. It is
+	// inverted from the *OK flags below so a bare dataMsg (tests, and any
+	// future producer that does not read tmux) still means "conductRaw is
+	// what was read".
+	conductMissed bool
+	deferMark     deferMark  // this session's defer, valid when deferMarkOK
+	deferMarkOK   bool       // the mark read succeeded; false keeps the last mark
+	fleet         []fleetRow // every session, for judging a defer's blocker
+	fleetOK       bool       // the listing succeeded; false is never "blocker gone"
+	claudePane    string     // the claude pane this poll bound to, "" when none was seen
+	unmapped      bool       // a claude pane was seen, and the hook has written no map for it
+	sessionName   string     // this head's tmux session, valid when lineageOK
+	lineage       []crumb    // handoff ancestors, root first, valid when lineageOK
+	lineageOK     bool       // the lineage read succeeded; false keeps the last chain
 }
 
 // turnEndedByIdle reports whether kind reads as "the main thread's turn
@@ -1787,7 +1789,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.polling = false
 		// Ahead of the rotation early-returns below: the conduct chip must
 		// track the lobby regardless of which transcript this head is bound to.
-		m.conductRaw = msg.conductRaw
+		// A failed read keeps the last value rather than blanking the chip and
+		// disarming the space-key gate for a tick; the heartbeat's own age
+		// check (conductStaleAfter, judged at render time) still retires a
+		// value that stops being refreshed.
+		if !msg.conductMissed {
+			m.conductRaw = msg.conductRaw
+		}
 		if msg.deferMarkOK {
 			m.deferMark = msg.deferMark
 		}
@@ -1803,7 +1811,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// chip stops being a promise the moment it becomes a fact. Compared by
 		// conductOn, not by mode string: the lobby may answer a "conducting"
 		// request with "paused", which is the same thing to this chip.
-		if m.conductPendingMode != "" {
+		if m.conductPendingMode != "" && !msg.conductMissed {
 			if mode, ok := parseConductValue(msg.conductRaw, msg.time); ok &&
 				conductOn(mode) == conductOn(m.conductPendingMode) {
 				m.conductPendingMode = ""

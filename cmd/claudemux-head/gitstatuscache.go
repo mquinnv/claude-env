@@ -12,9 +12,10 @@ import (
 
 // The main-dirty probe runs `git status` on the session's main checkout every
 // mainDirtyProbeInterval, for as long as the session works outside a
-// worktree. Most sessions share a handful of main checkouts, so twenty heads
-// meant twenty `git status` runs on the same few repos every five seconds
-// (~8 git execs/s measured 2026-12-01), each one rescanning the whole tree.
+// worktree or until the warning latches. Most sessions share a handful of main
+// checkouts, so twenty heads meant twenty `git status` runs on the same few
+// repos every five seconds: ~4 `git status` runs per second, each one
+// rescanning the whole tree (~8 git execs/s in all, measured 2026-12-01).
 // The answer is the same for every head looking at a checkout, so a head that
 // finds no recent answer runs git and writes the result to
 // snapshotDir()/git-<hash>.json, and heads probing within the interval reuse
@@ -24,6 +25,13 @@ import (
 // and still count. Beyond that the wall clock has stepped back, and trusting
 // the entry would freeze every head on it until the clock caught up.
 const gitStatusClockSkew = time.Second
+
+// gitStatusFormatVersion is folded into the cache key. Bump it whenever
+// mainStatusSnapshot's git arguments or output shape change: during a rollout
+// old and new heads run side by side, and a head comparing its baseline with
+// an answer of the other shape would see every line as new and latch a false
+// warning.
+const gitStatusFormatVersion = "1"
 
 type gitStatusEntry struct {
 	At     time.Time `json:"at"`
@@ -35,7 +43,7 @@ func gitStatusCachePath(dir string) string {
 	if base == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(dir))
+	sum := sha256.Sum256([]byte(gitStatusFormatVersion + "\x00" + dir))
 	return filepath.Join(base, "git-"+hex.EncodeToString(sum[:8])+".json")
 }
 

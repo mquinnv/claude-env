@@ -98,8 +98,8 @@ func listPanes(self string) string {
 	if self == "" {
 		return ""
 	}
-	// Callers run on the Update loop's commands (teardown, shell split,
-	// reboot, defer nudge), so a wedged tmux server must never hang them. The
+	// Callers run inside tea.Cmds (teardown, shell split, reboot, defer
+	// nudge), so a wedged tmux server must never hang them. The
 	// 1 Hz poll no longer calls this; it rebuilds the same listing from the
 	// shared snapshot (tmuxsnap.go). Bound the subprocess with a hard deadline
 	// and treat a timeout like any other failure to shell out.

@@ -42,20 +42,26 @@ import (
 // snapshotMaxAge is how old a shared snapshot may be before a head stops
 // trusting it and polls tmux itself. It must stay well under
 // conductStaleAfter: the snapshot carries the lobby's conduct heartbeat, and
-// the heartbeat's age as a follower sees it is the snapshot's age plus up to
-// ~2s (the lobby's write cadence and the heartbeat's whole-second stamp). A
-// snapshot old enough to push that sum past conductStaleAfter would blink the
-// conduct chip off and drop space on a loaded machine. It also bounds how long
-// a stalled poller can go unnoticed: a leader whose whole poll is wedged (not
-// just failing) keeps its lock, and followers fall back to their own exec
-// once its last snapshot is this old.
-const snapshotMaxAge = 2 * time.Second
+// the oldest heartbeat a follower can render is the sum of three terms: the
+// snapshot's age (up to snapshotMaxAge); up to ~2s from the lobby's write
+// cadence and the heartbeat's whole-second stamp; and up to ~1s more because
+// the head keeps the value until its next poll and re-judges it against the
+// clock at render time. A snapshot old enough to push that sum past
+// conductStaleAfter would blink the conduct chip off and drop space on a
+// loaded machine. It also bounds how long a stalled poller can go unnoticed: a
+// leader whose poll has stopped running altogether (its process stopped, or
+// its tick loop stalled) keeps its lock without ever counting a failure, and
+// followers fall back to their own exec once its last snapshot is this old.
+const snapshotMaxAge = 1500 * time.Millisecond
 
-// snapshotFormatVersion is folded into snapshotKey, so the snapshot file's name
-// changes whenever its row layout does. During a rollout old and new heads
-// run side by side under one server; with distinct files each format elects
-// its own poller and nobody parses rows written by the other binary. Bump it
-// with any change to snapshotArgs, snapPaneFormat or the section tags.
+// snapshotFormatVersion is folded into snapshotKey, together with the batched
+// argv itself, so the snapshot file's name changes whenever its row layout
+// does. During a rollout old and new heads run side by side under one server;
+// with distinct files each format elects its own poller and nobody parses rows
+// written by the other binary. Any change to snapshotArgs or the formats and
+// tags it embeds (fleetFormat, lineageFormat, deferMarkFormat, snapPaneFormat)
+// already changes the key on its own; bump this only for a change to how the
+// output is parsed that leaves the argv untouched.
 const snapshotFormatVersion = "2"
 
 // Section tags. Every line of the batched output starts with one, so the
@@ -107,9 +113,10 @@ type snapPane struct {
 	mark                                                      deferMark
 }
 
-// parsedSnapshot splits a snapshot's output into its sections. fleet, lineage
-// and conduct keep the text the old per-command reads returned, so parseFleet
-// and parseLineage are reused unchanged; panes are parsed rows.
+// parsedSnapshot splits a snapshot's output into its sections. fleet and
+// lineage are the raw fleetFormat / lineageFormat listings parseFleet and
+// parseLineage read; conduct is the trimmed global value (first session's
+// row); panes are parsed rows.
 type parsedSnapshot struct {
 	fleet, lineage string
 	conduct        string
@@ -160,9 +167,9 @@ func (p parsedSnapshot) self(selfPane string) (snapPane, bool) {
 	return snapPane{}, false
 }
 
-// paneListing rebuilds what `list-panes -s -t selfPane -f pane_dead==0 -F
-// "#{pane_id} #{window_id} #{pane_current_command} #{pane_current_path}"`
-// would print: the live panes of selfPane's session, in server order. "" when
+// paneListing rebuilds what `list-panes -s -t selfPane -f
+// '#{==:#{pane_dead},0}' -F "#{pane_id} #{window_id} #{pane_current_command}
+// #{pane_current_path}"` (listPanes in panemap.go) would print: the live panes of selfPane's session, in server order. "" when
 // selfPane is not on the server, as the real call's failure would be.
 func (p parsedSnapshot) paneListing(selfPane string) string {
 	me, ok := p.self(selfPane)
@@ -217,7 +224,9 @@ func (p parsedSnapshot) forPane(selfPane string) headPoll {
 //
 // It is per-process: writes to this session's mark by another process (the
 // lobby, or the `defer` CLI) are not covered, and this head may show the old
-// value for up to one snapshot age (snapshotMaxAge) after them.
+// value for up to snapshotMaxAge plus one poll interval after them: the
+// snapshot it reads may predate the write by up to snapshotMaxAge, and it
+// keeps what it read until its next poll.
 var lastLocalTmuxWrite atomic.Int64
 
 // noteTmuxWrite records a local write; call it after the write returns.
@@ -239,19 +248,25 @@ var snapshotDir = func() string {
 // (-L sockets) never share answers, and a server restarted on the same socket
 // (which reuses pane ids) never answers from the dead server's snapshot. The
 // session index is left out: every session on the server shares one poller.
-// snapshotFormatVersion is folded in too (see there). "" outside tmux, which
-// disables sharing.
+// snapshotFormatVersion and the batched argv are folded in too (see
+// snapshotFormatVersion). "" outside tmux, which disables sharing.
 func snapshotKey() string {
-	tm := os.Getenv("TMUX")
-	if tm == "" {
+	return snapshotKeyFor(os.Getenv("TMUX"), snapshotFormatVersion, snapshotArgs())
+}
+
+// snapshotKeyFor is snapshotKey with its inputs passed in, so tests can show
+// the key moves with the version and the argv.
+func snapshotKeyFor(tmuxEnv, version string, args []string) string {
+	if tmuxEnv == "" {
 		return ""
 	}
-	f := strings.SplitN(tm, ",", 3)
+	f := strings.SplitN(tmuxEnv, ",", 3)
 	server := f[0]
 	if len(f) > 1 {
 		server += "," + f[1]
 	}
-	sum := sha256.Sum256([]byte("v" + snapshotFormatVersion + "\x00" + server))
+	format := version + "\x00" + strings.Join(args, "\x00")
+	sum := sha256.Sum256([]byte(format + "\x00\x00" + server))
 	return hex.EncodeToString(sum[:8])
 }
 
@@ -268,8 +283,10 @@ var pollerState struct {
 // leaderMaxFailures is how many publishes in a row a leader may fail (its tmux
 // exec or its snapshot write) before it resigns. Without it a leader that
 // cannot publish would hold the lock forever and every follower would fall
-// back to its own exec on every tick. A leader whose poll is wedged outright
-// never reaches this count; snapshotMaxAge's fallback covers that case.
+// back to its own exec on every tick. A hung tmux exec does count: the poll's
+// 2s deadline cuts it off and it reads as a failure. Only a leader whose poll
+// stops running altogether (its process stopped, or its tick/Update loop
+// stalled) never reaches this count; snapshotMaxAge's fallback covers that.
 const leaderMaxFailures = 3
 
 // notePublish records whether this tick's leader publish worked, resigning

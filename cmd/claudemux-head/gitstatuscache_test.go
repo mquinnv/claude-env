@@ -44,9 +44,9 @@ func writeGitStatusEntry(t *testing.T, repo string, at time.Time, status string)
 	}
 }
 
-// The lower bound is the baseline, not the process: an answer written after
-// the head started but before its baseline was taken may list a file that
-// was cleaned up in between, which the comparison would call new dirt.
+// The lower bound is the baseline time: an answer written before this head's
+// baseline was taken may list a file cleaned up since, which the comparison
+// would call new dirt.
 func TestSharedMainStatusIgnoresAnswersOlderThanTheBaseline(t *testing.T) {
 	repo := gitRepoWithJunk(t)
 	processStart := time.Now()
@@ -81,5 +81,46 @@ func TestSharedMainStatusNeverPublishesAFailedRun(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("a failed run left %s behind (stat err %v)", path, err)
+	}
+}
+
+// Each checkout has its own entry: an answer for one repo must never be
+// handed to a head asking about another.
+func TestSharedMainStatusKeysByCheckout(t *testing.T) {
+	a, b := gitRepoWithJunk(t), gitRepoWithJunk(t)
+	if err := os.WriteFile(filepath.Join(b, "only-b.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now()
+	if got, ok := sharedMainStatus(ctx, a, now, now); !ok || strings.Contains(got, "only-b.txt") {
+		t.Fatalf("status of A = %q, %v", got, ok)
+	}
+	got, ok := sharedMainStatus(ctx, b, now, now)
+	if !ok || !strings.Contains(got, "only-b.txt") {
+		t.Errorf("status of B = %q, %v; want B's own status listing only-b.txt", got, ok)
+	}
+}
+
+// The probe passes its baseline time through: a shared answer stamped before
+// the baseline, listing a file the baseline lacks, must not count as dirt.
+func TestMainDirtyProbeIgnoresSharedAnswersOlderThanItsBaseline(t *testing.T) {
+	oldDir := snapshotDir
+	cache := t.TempDir()
+	snapshotDir = func() string { return cache }
+	t.Cleanup(func() { snapshotDir = oldDir })
+
+	repo := gitRepoWithJunk(t)
+	baseline, ok := mainStatusSnapshot(context.Background(), repo)
+	if !ok {
+		t.Fatal("snapshot of a real repo failed")
+	}
+	baselineAt := time.Now()
+	if gitStatusCachePath(repo) == "" {
+		t.Fatal("no cache path: the test needs sharing on")
+	}
+	writeGitStatusEntry(t, repo, baselineAt.Add(-time.Second), baseline+"\\n?? stale.txt")
+	if msg := mainDirtyProbeCmd(repo, baseline, baselineAt)().(mainDirtyMsg); msg.dirtied {
+		t.Error("probe used a shared answer from before its baseline and reported dirt")
 	}
 }

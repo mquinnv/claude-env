@@ -34,7 +34,8 @@ import (
 // mainDirtyProbeInterval is how often the main checkout is re-read while a
 // marked session is outside a worktree and has not yet dirtied it. One
 // `git status` every few seconds on a repo the user is not otherwise touching
-// is cheap; the teardown gate probes at a similar cadence. The probe stops on
+// is cheap per head; heads looking at the same checkout share the answer
+// (gitstatuscache.go). The teardown gate probes at a similar cadence. The probe stops on
 // its own once the session enters a worktree or the warning latches.
 const mainDirtyProbeInterval = 5 * time.Second
 
@@ -45,6 +46,7 @@ type mainDirtyMsg struct{ dirtied bool }
 // any failure — git missing, not a repo, timeout — and a caller must then
 // treat the baseline as unavailable rather than as "clean": an empty baseline
 // would make every pre-existing untracked file look like the session's doing.
+// Changing its git arguments or output shape means bumping gitStatusFormatVersion.
 func mainStatusSnapshot(ctx context.Context, dir string) (status string, ok bool) {
 	if dir == "" {
 		return "", false

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -88,7 +89,7 @@ func pollHarness(t *testing.T) (dir, key string, execs *int) {
 		if pollerState.lockFD != nil {
 			pollerState.lockFD.Close()
 		}
-		pollerState.leader, pollerState.lockFD = false, nil
+		pollerState.leader, pollerState.lockFD, pollerState.failures = false, nil, 0
 		pollerState.mu.Unlock()
 	}
 	resetPoller()
@@ -114,6 +115,13 @@ func holdLock(t *testing.T, dir, key string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { f.Close() })
+}
+
+// isLeader reads pollerState.leader under its lock.
+func isLeader() bool {
+	pollerState.mu.Lock()
+	defer pollerState.mu.Unlock()
+	return pollerState.leader
 }
 
 func TestSharedPollLeaderPublishes(t *testing.T) {
@@ -206,9 +214,7 @@ func TestSharedPollLeaderResignsAfterFailedPublishes(t *testing.T) {
 		if hp := sharedPoll(context.Background(), "%1"); hp.ok {
 			t.Fatalf("poll %d: a failed exec must read as a failure", i)
 		}
-		pollerState.mu.Lock()
-		leader := pollerState.leader
-		pollerState.mu.Unlock()
+		leader := isLeader()
 		if want := i < leaderMaxFailures; leader != want {
 			t.Fatalf("after %d failed publishes leader = %v, want %v", i, leader, want)
 		}
@@ -265,12 +271,14 @@ func TestSnapshotUsable(t *testing.T) {
 	}
 }
 
-// The conduct heartbeat reaches a follower inside the snapshot, so a follower
-// sees it as old as the snapshot plus the lobby's ~2s of cadence and rounding.
-// A usable snapshot must never make a live heartbeat look expired.
+// The conduct heartbeat reaches a follower inside the snapshot, so the oldest
+// heartbeat a follower renders is the snapshot's age (up to snapshotMaxAge),
+// plus ~2s of lobby cadence and whole-second stamping, plus ~1s for the head
+// holding the value until its next poll and re-judging it at render time. A
+// usable snapshot must never make a live heartbeat look expired.
 func TestSnapshotMaxAgeLeavesConductHeadroom(t *testing.T) {
-	if snapshotMaxAge+2*time.Second >= conductStaleAfter {
-		t.Errorf("snapshotMaxAge %v + 2s >= conductStaleAfter %v: followers would drop a live conduct heartbeat",
+	if snapshotMaxAge+3*time.Second >= conductStaleAfter {
+		t.Errorf("snapshotMaxAge %v + 3s >= conductStaleAfter %v: followers would drop a live conduct heartbeat",
 			snapshotMaxAge, conductStaleAfter)
 	}
 }
@@ -299,8 +307,8 @@ func TestSharedPollTakesOverWhenLeaderExits(t *testing.T) {
 	}
 	f.Close() // the old poller exits; the kernel drops its lock
 	sharedPoll(context.Background(), "%1")
-	if *execs != 1 || !pollerState.leader {
-		t.Errorf("after the leader left: execs=%d leader=%v, want 1/true", *execs, pollerState.leader)
+	if leader := isLeader(); *execs != 1 || !leader {
+		t.Errorf("after the leader left: execs=%d leader=%v, want 1/true", *execs, leader)
 	}
 }
 
@@ -392,5 +400,102 @@ func TestSnapshotArgsAgainstRealTmux(t *testing.T) {
 	}
 	if !reflect.DeepEqual(beta.lineage, want) {
 		t.Errorf("beta lineage = %+v, list-sessions says %+v", beta.lineage, want)
+	}
+}
+
+// The key folds in the batched argv and the parser version, so any change to
+// the formats snapshotArgs embeds moves heads onto a new snapshot file without
+// a manual version bump.
+func TestSnapshotKeyFollowsFormat(t *testing.T) {
+	const tm = "/tmp/tmux-501/default,123,0"
+	args := snapshotArgs()
+	base := snapshotKeyFor(tm, snapshotFormatVersion, args)
+	t.Setenv("TMUX", tm)
+	if got := snapshotKey(); got != base {
+		t.Errorf("snapshotKey() = %q, want snapshotKeyFor with the live args %q", got, base)
+	}
+	changed := append([]string(nil), args...)
+	changed[len(changed)-1] += "\t#{pane_pid}"
+	if snapshotKeyFor(tm, snapshotFormatVersion, changed) == base {
+		t.Error("a changed format in the argv kept the same key")
+	}
+	if snapshotKeyFor(tm, snapshotFormatVersion+"x", args) == base {
+		t.Error("a bumped parser version kept the same key")
+	}
+}
+
+// One good publish clears the failure count: a leader that fails, fails,
+// succeeds, fails, fails has never failed leaderMaxFailures times in a row.
+func TestSharedPollLeaderFailureCountResets(t *testing.T) {
+	if leaderMaxFailures <= 2 {
+		t.Fatalf("test assumes leaderMaxFailures > 2, got %d", leaderMaxFailures)
+	}
+	pollHarness(t)
+	results := []bool{false, false, true, false, false}
+	i := 0
+	runSnapshotTmux = func(context.Context) (string, error) {
+		ok := results[i]
+		i++
+		if !ok {
+			return "", errors.New("tmux hiccup")
+		}
+		return snapFixture, nil
+	}
+	for n, want := range results {
+		if hp := sharedPoll(context.Background(), "%1"); hp.ok != want {
+			t.Fatalf("poll %d ok = %v, want %v", n+1, hp.ok, want)
+		}
+	}
+	if !isLeader() {
+		t.Error("leader resigned although it never failed leaderMaxFailures times in a row")
+	}
+}
+
+// A snapshot file a follower cannot trust (unparseable, or with no stamp) is
+// treated as missing: the follower reads tmux itself, once.
+func TestSharedPollFollowerFallsBackOnBadSnapshotFile(t *testing.T) {
+	cases := map[string]string{
+		"corrupt": "{",
+		"zero At": `{"at":"0001-01-01T00:00:00Z","out":` + strconv.Quote(snapFixture) + `}`,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir, key, execs := pollHarness(t)
+			holdLock(t, dir, key)
+			if err := os.WriteFile(filepath.Join(dir, key+".snap"), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if hp := sharedPoll(context.Background(), "%1"); !hp.ok {
+				t.Fatal("fallback poll failed")
+			}
+			if *execs != 1 {
+				t.Errorf("fallback ran %d execs, want exactly 1", *execs)
+			}
+		})
+	}
+}
+
+// A leader whose tmux read works but whose snapshot write does not still
+// answers for its own pane, and resigns after leaderMaxFailures such ticks so
+// a head that can publish takes over.
+func TestSharedPollLeaderResignsWhenPublishFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the directory permissions this test relies on")
+	}
+	dir, _, _ := pollHarness(t)
+	if hp := sharedPoll(context.Background(), "%1"); !hp.ok || !isLeader() {
+		t.Fatalf("first poll: ok=%v leader=%v, want a publishing leader", hp.ok, isLeader())
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	for i := 1; i <= leaderMaxFailures; i++ {
+		if hp := sharedPoll(context.Background(), "%1"); !hp.ok {
+			t.Fatalf("poll %d: the exec worked, so the leader's own answer must be ok", i)
+		}
+		if want := i < leaderMaxFailures; isLeader() != want {
+			t.Fatalf("after %d failed publishes leader = %v, want %v", i, isLeader(), want)
+		}
 	}
 }

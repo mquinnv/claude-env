@@ -43,9 +43,10 @@ import (
 // for untargeted commands.
 
 // snapshotMaxAge is how old a shared snapshot may be before a head stops
-// trusting it and polls tmux itself. It must stay well under
-// conductStaleAfter: the snapshot carries the lobby's conduct heartbeat, and
-// the oldest heartbeat a follower can render is the sum of three terms: the
+// trusting it and polls tmux itself. The sum below must stay under
+// conductStaleAfter (today ~0.5s of headroom;
+// TestSnapshotMaxAgeLeavesConductHeadroom pins it): the snapshot carries the
+// lobby's conduct heartbeat, and the oldest heartbeat a follower can render is the sum of three terms: the
 // snapshot's age (up to snapshotMaxAge); up to ~2s from the lobby's write
 // cadence and the heartbeat's whole-second stamp; and up to ~1s more because
 // the head keeps the value until its next poll and re-judges it against the
@@ -80,8 +81,9 @@ const (
 // snapPaneFormat is one row per pane on the server: enough to rebuild a
 // session-scoped listPanes listing for any head, plus the session name its
 // lineage needs and the defer mark its poll reads. The path is last because it
-// is the only field this tool lets contain a tab (sanitizeDeferReason flattens
-// tabs in the defer reason to spaces); SplitN keeps any tabs in it.
+// is the only field this tool writes that may contain a tab
+// (sanitizeDeferReason flattens tabs in the defer reason to spaces); SplitN
+// keeps any tabs in it.
 func snapPaneFormat() string {
 	return snapTagPane + "#{pane_id}\t#{session_id}\t#{session_name}\t#{pane_dead}\t#{window_id}\t#{pane_current_command}\t" +
 		deferMarkFormat() + "\t#{pane_current_path}"
@@ -184,7 +186,10 @@ func (p parsedSnapshot) self(selfPane, preferSession string) (snapPane, bool) {
 
 // tmuxSessionID returns the id of the session this process was started in, as
 // tmux formats it ("$3"), from $TMUX ("socket,pid,N", where N is that
-// session's numeric id). "" when $TMUX carries no session field.
+// session's numeric id). "" when $TMUX carries no session field. The id is
+// fixed when the pane is spawned, so after join-pane or move-window it can
+// name a session the pane is no longer in; self() then falls back to the
+// first row.
 func tmuxSessionID(tmuxEnv string) string {
 	f := strings.SplitN(tmuxEnv, ",", 3)
 	if len(f) < 3 || f[2] == "" {
@@ -210,8 +215,9 @@ func (p parsedSnapshot) paneListing(me snapPane) string {
 }
 
 // headPoll is everything one head's poll reads from tmux, derived from a
-// snapshot. ok is false when the snapshot could not answer for this pane;
-// applyHeadPoll then marks every field as a failed read (see
+// snapshot. ok is false only when the head is outside tmux, when the batched
+// exec failed, or when this head's row was missing from the read it answered
+// from; applyHeadPoll then marks every field as a failed read (see
 // dataMsg.conductMissed).
 type headPoll struct {
 	listing     string
@@ -246,7 +252,8 @@ func (p parsedSnapshot) forPane(selfPane, preferSession string) headPoll {
 // lastLocalTmuxWrite is when this process last changed a tmux option its own
 // poll reads back (the defer mark). A shared snapshot taken before that write
 // would show the old value and briefly undo it on screen, so such a snapshot
-// is not used; the head reads tmux itself instead. Unix nanoseconds.
+// is not used for this head (the poller still publishes its own); the head
+// reads tmux itself instead. Unix nanoseconds.
 //
 // It is per-process: writes to this session's mark by another process (the
 // lobby, or the `defer` CLI) are not covered, and this head may show the old
@@ -254,16 +261,17 @@ func (p parsedSnapshot) forPane(selfPane, preferSession string) headPoll {
 // snapshot it reads may predate the write by up to snapshotMaxAge, and it
 // keeps what it read until its next poll.
 //
-// Only the defer mark needs this guard: the snapshot's fleet and lineage rows
-// are only consulted for other sessions, never read back for this one.
+// Only the defer mark needs this guard: this process never writes the options
+// the fleet and lineage rows carry.
 var lastLocalTmuxWrite atomic.Int64
 
 // noteTmuxWrite records a local write; call it after the write returns.
 func noteTmuxWrite() { lastLocalTmuxWrite.Store(time.Now().UnixNano()) }
 
 // snapshotDir holds the lock and snapshot files, one lock/snapshot pair per
-// snapshotKey (tmux server, format version and argv), plus gitstatuscache.go's shared git-*.json
-// status files. A variable so tests can point it at a temp dir.
+// snapshotKey (tmux server, format version and argv), plus gitstatuscache.go's
+// shared git-*.json status files. A variable so tests can point it at a temp
+// dir.
 var snapshotDir = func() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -276,7 +284,7 @@ var snapshotDir = func() string {
 // server pid in $TMUX ("socket,pid,session"), so heads on different servers
 // (-L sockets) never share answers, and a server restarted on the same socket
 // (which reuses pane ids) never answers from the dead server's snapshot. The
-// session index is left out: every session on the server shares one poller.
+// session id is left out: every session on the server shares one poller.
 // snapshotFormatVersion and the batched argv are folded in too (see
 // snapshotFormatVersion). "" outside tmux, which disables sharing.
 func snapshotKey() string {
@@ -422,25 +430,45 @@ func readSnapshot(dir, key string) (tmuxSnapshot, bool) {
 // since it was taken, so its age can no longer be judged.
 const snapshotFutureSlack = time.Second
 
+// clampLastWrite returns lastWrite, or 0 when it is more than
+// snapshotFutureSlack past now: the clock stepped back after the write, and
+// honouring the stamp would distrust every snapshot until the clock caught up.
+func clampLastWrite(lastWrite int64, now time.Time) int64 {
+	if lastWrite > now.Add(snapshotFutureSlack).UnixNano() {
+		return 0
+	}
+	return lastWrite
+}
+
+// effectiveLastWrite is lastLocalTmuxWrite as judged at now (see
+// clampLastWrite).
+func effectiveLastWrite(now time.Time) int64 {
+	return clampLastWrite(lastLocalTmuxWrite.Load(), now)
+}
+
 // snapshotUsable reports whether a follower may answer from s instead of
 // reading tmux: recent enough, not from the future, and not older than this
 // head's own last write. A lastWrite more than snapshotFutureSlack in the
-// future is ignored: the clock stepped back after the write, and honouring it
-// would turn sharing off until the clock caught up.
+// future is ignored (see clampLastWrite).
 func snapshotUsable(s tmuxSnapshot, now time.Time, lastWrite int64) bool {
 	if age := now.Sub(s.At); age > snapshotMaxAge || age < -snapshotFutureSlack {
 		return false
 	}
-	if lastWrite > now.Add(snapshotFutureSlack).UnixNano() {
-		lastWrite = 0
-	}
-	return s.At.UnixNano() >= lastWrite
+	return s.At.UnixNano() >= clampLastWrite(lastWrite, now)
 }
 
 // sharedPoll answers one head's poll. The poller reads tmux and publishes;
 // a follower reads the published snapshot when it is usable and tmux itself
 // (one exec, not published) when it is not. Outside tmux, or when the poll
 // directory is unusable, every head reads for itself — still one exec.
+//
+// The poller's own snapshot can predate a defer write of this head's that
+// finished while the exec ran, and so miss it. That snapshot is still
+// published (it is valid for every other head), but this head is answered
+// from a fresh read of its own, as a follower on a stale snapshot would be,
+// rather than flash the old mark or report a failed read. The fresh exec
+// starts after the write, so its mark is current; it happens only on the tick
+// right after a local write.
 func sharedPoll(ctx context.Context, selfPane string) headPoll {
 	dir, key := snapshotDir(), snapshotKey()
 	session := tmuxSessionID(os.Getenv("TMUX"))
@@ -451,17 +479,13 @@ func sharedPoll(ctx context.Context, selfPane string) headPoll {
 		if !ok {
 			return headPoll{}
 		}
-		// A defer write of ours that finished after the exec started may be
-		// missing from it. The snapshot is still published (it is valid for
-		// every other head), but this head keeps its last values for a tick
-		// rather than flash the old mark.
-		if s.At.UnixNano() < lastLocalTmuxWrite.Load() {
-			return headPoll{}
+		if s.At.UnixNano() >= effectiveLastWrite(time.Now()) {
+			return parseSnapshot(s.Out).forPane(selfPane, session)
 		}
-		return parseSnapshot(s.Out).forPane(selfPane, session)
-	}
-	if shared {
-		if s, ok := readSnapshot(dir, key); ok && snapshotUsable(s, time.Now(), lastLocalTmuxWrite.Load()) {
+		// Predates our own write: fall through to a fresh, unpublished read.
+	} else if shared {
+		now := time.Now()
+		if s, ok := readSnapshot(dir, key); ok && snapshotUsable(s, now, effectiveLastWrite(now)) {
 			if hp := parseSnapshot(s.Out).forPane(selfPane, session); hp.ok {
 				return hp
 			}

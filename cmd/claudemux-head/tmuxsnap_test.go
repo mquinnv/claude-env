@@ -126,13 +126,42 @@ func TestTmuxSessionID(t *testing.T) {
 	}
 }
 
-// sharedPoll threads $TMUX's session through to forPane.
+// sharedPoll threads $TMUX's session through to forPane on every path: the
+// leader's own snapshot, a follower's fresh published snapshot, and a
+// follower's fallback exec.
 func TestSharedPollUsesTmuxSession(t *testing.T) {
-	dir, _, _ := pollHarness(t)
-	runSnapshotTmux = func(context.Context) (string, error) { return snapFixtureGrouped, nil }
-	t.Setenv("TMUX", filepath.Join(dir, "sock")+",1,6")
-	if hp := sharedPoll(context.Background(), "%5"); !hp.ok || hp.sessionName != "g2" {
-		t.Errorf("sharedPoll(%%5) in session $6 = %q (ok=%v), want g2", hp.sessionName, hp.ok)
+	cases := []struct {
+		name      string
+		setup     func(t *testing.T, dir, key string)
+		wantExecs int
+	}{
+		{"leader", func(*testing.T, string, string) {}, 1},
+		// No commas in these names: t.TempDir() embeds the test name, and a
+		// comma in the socket path would break $TMUX's field split.
+		{"follower with fresh snapshot", func(t *testing.T, dir, key string) {
+			holdLock(t, dir, key)
+			writeSnapshot(dir, key, tmuxSnapshot{At: time.Now(), Out: snapFixtureGrouped})
+		}, 0},
+		{"follower fallback exec", func(t *testing.T, dir, key string) {
+			holdLock(t, dir, key)
+		}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _, _ := pollHarness(t)
+			t.Setenv("TMUX", filepath.Join(dir, "sock")+",1,6")
+			key := snapshotKey()
+			execs := 0
+			runSnapshotTmux = func(context.Context) (string, error) { execs++; return snapFixtureGrouped, nil }
+			tc.setup(t, dir, key)
+			hp := sharedPoll(context.Background(), "%5")
+			if !hp.ok || hp.sessionName != "g2" || hp.mark.Raw != "1" {
+				t.Errorf("sharedPoll(%%5) in session $6 = %q mark %+v (ok=%v), want g2's row", hp.sessionName, hp.mark, hp.ok)
+			}
+			if execs != tc.wantExecs {
+				t.Errorf("ran %d execs, want %d", execs, tc.wantExecs)
+			}
+		})
 	}
 }
 
@@ -202,28 +231,59 @@ func TestSharedPollLeaderPublishes(t *testing.T) {
 
 // A defer write of this head's that finishes while the leader's exec is
 // running may be missing from that exec's output. The leader still publishes
-// (the snapshot is good for every other head) but reports a failed read for
-// itself, so it keeps its last values instead of flashing the old mark.
+// that snapshot (it is good for every other head) but answers itself from a
+// second, fresh exec that starts after the write, and stays leader.
 func TestSharedPollLeaderSkipsSnapshotPredatingOwnWrite(t *testing.T) {
 	dir, key, _ := pollHarness(t)
+	execs := 0
 	runSnapshotTmux = func(context.Context) (string, error) {
-		time.Sleep(2 * time.Millisecond)
-		noteTmuxWrite() // lands after takeSnapshot stamped At
-		return snapFixture, nil
+		execs++
+		if execs == 1 {
+			time.Sleep(2 * time.Millisecond)
+			noteTmuxWrite() // lands after takeSnapshot stamped At
+			return snapFixture, nil
+		}
+		return snapFixtureUndeferred, nil
 	}
-	if hp := sharedPoll(context.Background(), "%1"); hp.ok {
-		t.Errorf("leader answered from a snapshot older than its own write: %+v", hp)
+	hp := sharedPoll(context.Background(), "%1")
+	if !hp.ok {
+		t.Fatal("leader reported a failed read instead of answering from a fresh exec")
 	}
-	if _, ok := readSnapshot(dir, key); !ok {
-		t.Error("leader did not publish the snapshot for the other heads")
+	if execs != 2 {
+		t.Errorf("leader ran %d execs, want 2 (the published one and a fresh one for itself)", execs)
+	}
+	if hp.mark.Raw != "" {
+		t.Errorf("leader mark = %+v, want the fresh exec's (undeferred), not the stale snapshot's", hp.mark)
+	}
+	got, ok := readSnapshot(dir, key)
+	if !ok || got.Out != snapFixture {
+		t.Errorf("published snapshot = %q (ok=%v), want the first exec's; the fresh read must not be published", got.Out, ok)
 	}
 	if !isLeader() {
 		t.Error("a published snapshot counted as a failed publish")
 	}
-	// The next tick's exec starts after the write and answers normally.
-	runSnapshotTmux = func(context.Context) (string, error) { return snapFixture, nil }
-	if hp := sharedPoll(context.Background(), "%1"); !hp.ok {
-		t.Error("leader poll after the write failed")
+	// The next tick's exec starts after the write and answers on its own.
+	execs = 10 // past the stub's writing branch
+	if hp := sharedPoll(context.Background(), "%1"); !hp.ok || execs != 11 {
+		t.Errorf("leader poll after the write: ok=%v execs=%d, want ok with 1 exec", hp.ok, execs-10)
+	}
+}
+
+// A clock stepped back after this head's write leaves lastLocalTmuxWrite far
+// in the future. The leader must not take that as "every snapshot predates my
+// write": it answers from its own snapshot with a single exec.
+func TestSharedPollLeaderIgnoresFutureOwnWrite(t *testing.T) {
+	_, _, execs := pollHarness(t)
+	lastLocalTmuxWrite.Store(time.Now().Add(time.Hour).UnixNano())
+	hp := sharedPoll(context.Background(), "%1")
+	if !hp.ok {
+		t.Fatal("leader poll failed")
+	}
+	if *execs != 1 {
+		t.Errorf("leader ran %d execs, want 1", *execs)
+	}
+	if hp.mark.Raw != "1" {
+		t.Errorf("leader mark = %+v, want its own snapshot's", hp.mark)
 	}
 }
 

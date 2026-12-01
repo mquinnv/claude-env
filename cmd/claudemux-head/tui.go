@@ -1246,10 +1246,12 @@ func (m model) pollData() tea.Cmd {
 }
 
 // applyHeadPoll copies the shared tmux read into msg: the lobby's conduct
-// heartbeat, this session's defer mark, its lineage and the fleet. A failed
-// read (outside tmux, the batched exec failed, or this head's row was
-// missing) leaves every *OK flag false and sets conductMissed, so Update keeps
-// the last values and judgeBlocker never takes the miss as evidence.
+// heartbeat, this session's defer mark, its lineage and the fleet. hp.ok is
+// false only when the head is outside tmux, when the batched exec failed, or
+// when this head's row was missing; a leader whose snapshot predates its own
+// defer write answers from a fresh read instead (see sharedPoll). A failed
+// read leaves every *OK flag false and sets conductMissed, so Update keeps the
+// last values and judgeBlocker never takes the miss as evidence.
 func applyHeadPoll(hp headPoll, msg *dataMsg) {
 	if !hp.ok {
 		msg.conductMissed = true

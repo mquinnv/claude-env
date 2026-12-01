@@ -178,10 +178,14 @@ func readConductRequestOption(ctx context.Context) string {
 //   - a follower accepts a snapshot up to snapshotMaxAge old, and reads it on
 //     its own ~1s tick.
 //
-// That sums to about 4.5s, so a press no longer shows the pre-press mode for a
-// tick before flipping. It still stays short enough that a request nobody
-// applied (a lobby that quit between the read and the press) corrects itself
-// soon after. TestConductPendingWindowCoversSnapshotHop pins the budget.
+// 4.5s is a conservative sum of those four terms. They overlap: a follower
+// reads the newest file, so the leader's cadence already sits inside the
+// snapshot age, and that double-counted second is the slack that covers the
+// lobby poll's own time against a slow tmux. The window is long enough that the
+// chip does not show the pre-press mode before the answer arrives, and still
+// short enough that a request nobody applied (a lobby that quit between the
+// read and the press) corrects itself soon after.
+// TestConductPendingWindowCoversSnapshotHop pins the budget.
 const conductPendingWindow = 4500 * time.Millisecond
 
 // conductOn reports whether a published mode means the conductor may move you.

@@ -45,7 +45,9 @@ func gitStatusCachePath(dir string) string {
 	if base == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(gitStatusFormatVersion + "\x00" + dir))
+	// Clean the dir so trailing-slash spellings share an entry. An already-clean
+	// path hashes as before, so this needs no gitStatusFormatVersion bump.
+	sum := sha256.Sum256([]byte(gitStatusFormatVersion + "\x00" + filepath.Clean(dir)))
 	return filepath.Join(base, "git-"+hex.EncodeToString(sum[:8])+".json")
 }
 
@@ -55,9 +57,9 @@ func gitStatusCachePath(dir string) string {
 // compares against its own baseline, and an answer from BEFORE that baseline
 // could show a file someone cleaned up in between, which the comparison would
 // then call new dirt. Both stamps are start times, so a run that overlaps the
-// baseline counts as concurrent with it, which is harmless: it saw a state no
-// older than the baseline's. A fresh run is published for the others; a failed one
-// never is.
+// baseline counts as concurrent with it, which is nearly harmless: only a
+// cleanup landing during the baseline's own scan can slip through. A fresh run
+// is published for the others; a failed one never is.
 func sharedMainStatus(ctx context.Context, dir string, since, now time.Time) (string, bool) {
 	path := gitStatusCachePath(dir)
 	if path != "" && dir != "" {

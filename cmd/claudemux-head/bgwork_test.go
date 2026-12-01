@@ -1360,3 +1360,141 @@ func TestExtractLaunchStopShape(t *testing.T) {
 		})
 	}
 }
+
+// bgInterimPayload is the interim notification the harness sends when an async
+// agent stops with background work of its own still running, captured verbatim
+// from a real transcript on 2026-12-01 (only the output-file path's project
+// slug and session id are neutralized). It carries <status>completed</status>
+// although the agent is still running; the head used to retire the id on it
+// and publish Idle while the agent ran.
+const bgInterimPayload = "<task-notification>\n<task-id>a090f17958c1c9d47</task-id>\n" +
+	"<tool-use-id>toolu_01WEjjqLM7MTjq46TNYV87qM</tool-use-id>\n" +
+	"<output-file>/private/tmp/claude-501/-project/session/tasks/a090f17958c1c9d47.output</output-file>\n" +
+	"<status>completed</status>\n" +
+	"<summary>Agent \"Fold suggestions into PR 15\" is waiting on its own background work</summary>\n" +
+	"<note>This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.</note>\n" +
+	"<result>This agent has not reported yet: it is waiting on its own background work and will deliver its report through SubagentHandback when that finishes.\n</result>\n" +
+	"<usage><subagent_tokens>116491</subagent_tokens><tool_uses>31</tool_uses><duration_ms>261030</duration_ms></usage>\n" +
+	"</task-notification>"
+
+// bgFinalAfterInterimPayload is the notification that follows an interim one
+// under the same id once the agent really finishes (same shape as the 956
+// observed pairs): summary "finished", the ordinary note.
+const bgFinalAfterInterimPayload = "<task-notification>\n<task-id>a090f17958c1c9d47</task-id>\n" +
+	"<tool-use-id>toolu_01WEjjqLM7MTjq46TNYV87qM</tool-use-id>\n" +
+	"<status>completed</status>\n" +
+	"<summary>Agent \"Fold suggestions into PR 15\" finished</summary>\n" +
+	"<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>\n" +
+	"<result>Report delivered via SubagentHandback.</result>\n</task-notification>"
+
+// The other two still-running wordings observed on this machine.
+const (
+	bgLateMessagesPayload = "<task-notification>\n<task-id>a5e1</task-id>\n<status>completed</status>\n" +
+		"<summary>Agent \"x\" finished</summary>\n" +
+		"<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once. One or more messages sent to this agent arrived after this run's last step, too late for the result below. The agent is being resumed with them and will notify again. Wait for that notification before resending.</note>\n" +
+		"</task-notification>"
+	bgUserResumedPayload = "<task-notification>\n<task-id>a45bf02f10b1bbfbd</task-id>\n" +
+		"<summary>Agent \"Implement Task 6\" was resumed by the user</summary>\n" +
+		"<note>The user resumed this agent from its transcript view; it is running again. Do not treat its work as cancelled or relaunch it; its result arrives in a later task-notification for this task-id.</note>\n" +
+		"</task-notification>"
+)
+
+func TestBgStillRunningNotificationsAreNotCompletions(t *testing.T) {
+	for name, payload := range map[string]string{
+		"interim":       bgInterimPayload,
+		"late messages": bgLateMessagesPayload,
+		"user resumed":  bgUserResumedPayload,
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, e := range []Event{{Type: "queue-operation", QueueText: payload}, {Type: "user", UserText: payload}} {
+				if got := bgCompletions(e); len(got) != 0 {
+					t.Errorf("bgCompletions = %q, want none: the agent is still running", got)
+				}
+				if got := bgStillRunning(e); len(got) != 1 {
+					t.Errorf("bgStillRunning = %q, want one id", got)
+				}
+			}
+		})
+	}
+	if got := bgCompletions(Event{Type: "user", UserText: bgFinalAfterInterimPayload}); len(got) != 1 || got[0] != "a090f17958c1c9d47" {
+		t.Errorf("bgCompletions(final) = %q, want [a090f17958c1c9d47]", got)
+	}
+	if got := bgStillRunning(Event{Type: "user", UserText: bgFinalAfterInterimPayload}); len(got) != 0 {
+		t.Errorf("bgStillRunning(final) = %q, want none", got)
+	}
+}
+
+// The wording is matched only inside a real notification: prose quoting it
+// (this test file, the spec, a skill doc) must neither retire nor revive.
+func TestBgStillRunningIgnoresProse(t *testing.T) {
+	prose := "The harness sends " + bgInterimPayload + " mid-run."
+	if got := bgStillRunning(Event{Type: "user", UserText: prose}); len(got) != 0 {
+		t.Errorf("bgStillRunning = %q, want none: prose is not a notification", got)
+	}
+}
+
+// The cd-receiver sequence (2026-12-01): launch, interim notification, the
+// agent keeps writing its transcript, then the final notification. The
+// session must stay Background until the final one, not go Idle on the
+// interim.
+func TestBgInterimNotificationKeepsAgentRunning(t *testing.T) {
+	const id = "a090f17958c1c9d47"
+	launch := time.Date(2026, 12, 1, 21, 48, 23, 0, time.UTC)
+	b := newBgTracker()
+	b.subagentsDir = t.TempDir()
+	b.observe(bgAgentLaunch(t, id, "2026-12-01T21:48:23Z"), launch)
+
+	interim := launch.Add(4 * time.Minute)
+	bgTouchAgentFile(t, b.subagentsDir, id, interim)
+	b.observe([]Event{{Type: "queue-operation", QueueText: bgInterimPayload, Timestamp: "2026-12-01T21:52:23Z"}}, interim)
+	b.observe([]Event{{Type: "user", UserText: bgInterimPayload, Timestamp: "2026-12-01T21:52:24Z"}}, interim)
+
+	later := interim.Add(10 * time.Minute)
+	bgTouchAgentFile(t, b.subagentsDir, id, later.Add(-time.Minute))
+	n, oldest := b.outstanding(later)
+	if n != 1 {
+		t.Fatalf("outstanding = %d, want 1: an interim notification must not retire a running agent", n)
+	}
+	if !oldest.Equal(launch) {
+		t.Errorf("oldest = %v, want the original launch %v: the interim notice must not restamp it", oldest, launch)
+	}
+
+	b.observe([]Event{{Type: "queue-operation", QueueText: bgFinalAfterInterimPayload}}, later)
+	if n, _ := b.outstanding(later); n != 0 {
+		t.Errorf("outstanding = %d, want 0: the final notification retires the agent", n)
+	}
+	if got := b.unsure(); got != 0 {
+		t.Errorf("unsure = %d, want 0: the retirement was a fact", got)
+	}
+}
+
+// A user resuming a finished agent from its transcript view sets it running
+// again under no launch record; the harness's notice is the only sign, and
+// the agent's own transcript proves it, as for a queued SendMessage.
+func TestBgUserResumeNoticeRevivesARetiredAgent(t *testing.T) {
+	const id = "a45bf02f10b1bbfbd"
+	launch := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	b := newBgTracker()
+	b.subagentsDir = t.TempDir()
+	b.observe(bgAgentLaunch(t, id, "2026-12-01T10:00:00Z"), launch)
+	b.observe([]Event{bgDoneEvent(id)}, launch.Add(5*time.Minute))
+
+	resume := launch.Add(30 * time.Minute)
+	bgTouchAgentFile(t, b.subagentsDir, id, resume)
+	b.observe([]Event{{Type: "queue-operation", QueueText: bgUserResumedPayload, Timestamp: "2026-12-01T10:30:00Z"}}, resume)
+	if n, _ := b.outstanding(resume.Add(time.Minute)); n != 1 {
+		t.Errorf("outstanding = %d, want 1: the user resumed the agent", n)
+	}
+}
+
+// Without an agent transcript the notice proves nothing here (no spawn
+// grace), so it cannot hide the session from the conductor.
+func TestBgStillRunningWithoutAgentTranscriptIsNotCounted(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	b := newBgTracker()
+	b.subagentsDir = t.TempDir()
+	b.observe([]Event{{Type: "queue-operation", QueueText: bgInterimPayload, Timestamp: "2026-12-01T10:00:00Z"}}, now)
+	if n, _ := b.outstanding(now); n != 0 {
+		t.Errorf("outstanding = %d, want 0: no transcript, nothing proven running", n)
+	}
+}

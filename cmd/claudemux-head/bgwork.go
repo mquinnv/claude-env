@@ -24,7 +24,11 @@ import (
 // and a Monitor (see extractLaunch for each record's shape). Completions are
 // recognized by the notification that carries the same id back, except a
 // Monitor's streamed events, which share its id (see bgStatusRe), and by a
-// TaskStop's own result, since a stopped task is never notified. See
+// TaskStop's own result, since a stopped task is never notified. A
+// notification saying an agent is still running (interim, resumed, or
+// resuming with late messages) is not a completion: it keeps or re-registers
+// the agent on the same transcript-proved terms as a queued SendMessage (see
+// bgStillRunningRe). See
 // docs/superpowers/specs/2026-08-11-background-work-state-design.md for the
 // verified event shapes.
 //
@@ -90,6 +94,65 @@ func bgLaunches(e Event) []bgLaunch {
 	if e.BgMonitorID != "" {
 		ids = append(ids, bgLaunch{ID: e.BgMonitorID, Monitor: true, Timeout: e.BgMonitorTimeout})
 	}
+	// A notification saying the agent is still running is the harness's own
+	// word that this id is live, so it counts as the weak, transcript-proved
+	// record: it keeps an agent tracked if a launch was missed, and revives
+	// one the user resumed after its final notification retired it.
+	for _, id := range bgStillRunning(e) {
+		ids = append(ids, bgLaunch{ID: id, Agent: true, Queued: true})
+	}
+	return ids
+}
+
+// bgStillRunningRe recognizes the notifications the harness sends about an
+// agent that has NOT finished. They share the completion's id and most of its
+// shape, and two of the three carry <status>completed</status>, so without
+// this check the head retired a running agent and published Idle (2026-12-01,
+// cd-receiver: the conductor sent the user into that session twice while its
+// agents ran). Wordings, from this machine's transcripts on 2026-12-01:
+//
+//   - interim (974 seen): the agent stopped with background work of its own
+//     still running. Summary "… is waiting on its own background work", note
+//     ending "the result below may be interim", status completed. Every one
+//     observed was followed by a "finished" notification under the same id.
+//   - late messages (16): "… The agent is being resumed with them and will
+//     notify again." Summary "… finished", status completed.
+//   - user resume (4 real ones): "The user resumed this agent from its
+//     transcript view; it is running again." No status.
+//
+// The notification carries no structural field that tells these apart: the
+// queue-operation and its queued_command attachment record the same
+// origin/producer, status and usage as a final one. The note text is the
+// only signal, so the match is held to the <note> and <summary> elements of a
+// payload that already passed the prefix check.
+var bgStillRunningRe = regexp.MustCompile(
+	`<note>[^<>]*(?:the result below may be interim|it is running again|will notify again)[^<>]*</note>` +
+		`|<summary>[^<>]*is waiting on its own background work</summary>`)
+
+// bgNotifications returns the task-notification payloads this event carries,
+// in both delivery forms (see bgCompletions).
+func bgNotifications(e Event) []string {
+	var out []string
+	for _, text := range []string{e.QueueText, e.UserText} {
+		if strings.HasPrefix(strings.TrimSpace(text), bgNotificationPrefix) {
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+// bgStillRunning returns the ids this event reports as still running: a
+// notification about an agent that has stopped for now but will notify again.
+func bgStillRunning(e Event) []string {
+	var ids []string
+	for _, text := range bgNotifications(e) {
+		if !bgStillRunningRe.MatchString(text) {
+			continue
+		}
+		if m := bgTaskIDRe.FindStringSubmatch(text); m != nil {
+			ids = append(ids, m[1])
+		}
+	}
 	return ids
 }
 
@@ -109,7 +172,8 @@ var (
 // forms count: the queue-operation that lands the moment the task ends, and the
 // user turn carrying the same payload once the session wakes to consume it.
 // Retiring an id twice is harmless, and handling both means the feature
-// survives either form going away.
+// survives either form going away. A notification that says the agent is
+// still running (bgStillRunningRe) is not a completion, whatever its status.
 //
 // A TaskStop is the one ending that sends no notification at all: the harness
 // kills the task and records only the stop's own result (Event.BgStoppedID).
@@ -121,12 +185,12 @@ func bgCompletions(e Event) []string {
 	if e.BgStoppedID != "" {
 		ids = append(ids, e.BgStoppedID)
 	}
-	for _, text := range []string{e.QueueText, e.UserText} {
-		if !strings.HasPrefix(strings.TrimSpace(text), bgNotificationPrefix) {
-			continue
-		}
+	for _, text := range bgNotifications(e) {
 		if !bgStatusRe.MatchString(text) && !bgMonitorExpiredRe.MatchString(text) {
 			continue // a Monitor event: the monitor is still running
+		}
+		if bgStillRunningRe.MatchString(text) {
+			continue // an interim notice: the agent will notify again
 		}
 		if m := bgTaskIDRe.FindStringSubmatch(text); m != nil {
 			ids = append(ids, m[1])

@@ -416,3 +416,69 @@ its cap hides its session from the conductor until the human types there (the
 amber lobby row stays visible indefinitely). A decay on the doubt itself, or a
 process-liveness check that can positively confirm the work is still running
 (or gone), is a possible follow-up.
+
+## Addendum 2026-12-01: notifications that are not completions
+
+**Symptom.** In `cd-receiver` on 2026-12-01, the conductor sent the human into the
+session twice while its async agents were still running. Replaying that transcript
+through `bgTracker` showed agent `a090f17958c1c9d47` tracked at launch and retired
+four minutes later by a `queue-operation` carrying this payload, while the agent's
+own `subagents/agent-<id>.jsonl` was still being written:
+
+```
+<task-notification>
+<task-id>a090f17958c1c9d47</task-id>
+<tool-use-id>…</tool-use-id>
+<output-file>…</output-file>
+<status>completed</status>
+<summary>Agent "Fold suggestions into PR 15" is waiting on its own background work</summary>
+<note>This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.</note>
+<result>This agent has not reported yet: it is waiting on its own background work and will deliver its report through SubagentHandback when that finishes.
+</result>
+<usage>…</usage>
+</task-notification>
+```
+
+`bgCompletions` retired any notification with a `<status>`, and this one says
+`completed`. With nothing else outstanding, `classifyState` published `Idle`.
+
+**No structural signal.** The `queue-operation` and its `queued_command` attachment
+record the same `commandMode: "task-notification"`, `origin` (`producer:
+"session-task"`), status and usage as a final notification. Only the text says the
+agent is still running.
+
+**Wordings.** Every distinct `<note>` across this machine's transcripts on
+2026-12-01 was surveyed. Three say the agent is still running:
+
+| Case | Status | Summary | Note says | Seen |
+|---|---|---|---|---|
+| interim | `completed` | `… is waiting on its own background work` | `… the result below may be interim.` | 974 |
+| late messages | `completed` | `… finished` | `… The agent is being resumed with them and will notify again.` | 16 |
+| user resume | none | `… was resumed by the user` | `… it is running again. …` | 4 |
+
+Each of the 956 interim notifications seen in a structured payload was followed by a
+`finished` notification under the same id (sometimes after several interim ones).
+
+**Rule.** `bgStillRunningRe` matches those phrases inside the `<note>` element, or
+the interim `<summary>`. It applies only to a payload that already passed the
+`<task-notification>` prefix check, so prose quoting it (such as this spec) matches
+nothing. A matching notification:
+
+- is **not** a completion, whatever its status;
+- **is** a liveness record, treated like a queued `SendMessage` (`Agent`, `Queued`):
+  a no-op for an id already tracked (the launch time the switchboard shows does not
+  move), and for an untracked id it counts only while the agent's transcript exists
+  and is fresh, with no spawn grace. That revives an agent the user resumed after its
+  final notification, and keeps one the head never saw launch.
+
+The final notification (`… finished`, the ordinary note) retires the id as before.
+
+**Limit.** While an interim agent waits, its liveness is still its transcript's
+mtime. In `cd-receiver` the file kept advancing. An agent that waits silently on a
+background shell for longer than `bgAgentStallAge` (15m) expires into `Unsure`.
+`Unsure` is not `Idle`, so the conductor still skips the session.
+
+**ListAgents.** At the same moment, Claude Code's own `ListAgents` listed
+`a090f17958c1c9d47 · general-purpose · completed` while the agent ran. It reads the
+same task status, so it has the same blind spot. That is in Claude Code, outside
+claudemux.

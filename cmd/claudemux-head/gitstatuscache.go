@@ -11,11 +11,12 @@ import (
 )
 
 // The main-dirty probe runs `git status` on the session's main checkout every
-// mainDirtyProbeInterval, for as long as the session works outside a
-// worktree or until the warning latches. Most sessions share a handful of main
+// mainDirtyProbeInterval while a worktree-marked session works outside a
+// worktree, until the warning latches. Most sessions share a handful of main
 // checkouts, so twenty heads meant twenty `git status` runs on the same few
 // repos every five seconds: ~4 `git status` runs per second, each one
-// rescanning the whole tree (~8 git execs/s in all, measured 2026-12-01).
+// rescanning the whole tree (~8 git execs/s in all, measured 2026-12-01; the
+// rest were `git worktree list` and teardown-gate probes).
 // The answer is the same for every head looking at a checkout, so a head that
 // finds no recent answer runs git and writes the result to
 // snapshotDir()/git-<hash>.json, and heads probing within the interval reuse
@@ -23,7 +24,8 @@ import (
 
 // gitStatusClockSkew is how far in the future a shared answer may be stamped
 // and still count. Beyond that the wall clock has stepped back, and trusting
-// the entry would freeze every head on it until the clock caught up.
+// the entry would freeze every head on it until the clock caught up. Same
+// idea as snapshotFutureSlack in tmuxsnap.go.
 const gitStatusClockSkew = time.Second
 
 // gitStatusFormatVersion is folded into the cache key. Bump it whenever
@@ -52,7 +54,9 @@ func gitStatusCachePath(dir string) string {
 // than since. since is when the caller's baseline was taken: each head
 // compares against its own baseline, and an answer from BEFORE that baseline
 // could show a file someone cleaned up in between, which the comparison would
-// then call new dirt. A fresh run is published for the others; a failed one
+// then call new dirt. Both stamps are start times, so a run that overlaps the
+// baseline counts as concurrent with it, which is harmless: it saw a state no
+// older than the baseline's. A fresh run is published for the others; a failed one
 // never is.
 func sharedMainStatus(ctx context.Context, dir string, since, now time.Time) (string, bool) {
 	path := gitStatusCachePath(dir)

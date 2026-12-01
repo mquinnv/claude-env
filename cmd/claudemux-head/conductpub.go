@@ -169,12 +169,20 @@ func readConductRequestOption(ctx context.Context) string {
 	return strings.TrimSpace(string(out))
 }
 
-// conductPendingWindow bounds a head's optimistic flip after space. Three
-// seconds covers the round trip in the bad case — this head's poll, the
-// lobby's, and a slow tmux on each — while staying short enough that a request
-// nobody applied (a lobby that quit between the read and the press) corrects
-// itself before the user has read the chip twice.
-const conductPendingWindow = 3 * time.Second
+// conductPendingWindow bounds a head's optimistic flip after space. It must
+// outlast the worst-case round trip from the press to a follower seeing the
+// answer, which now runs through the shared snapshot (tmuxsnap.go):
+//   - the lobby picks the request up on its next ~1s poll, plus that poll's
+//     own time against a slow tmux;
+//   - the snapshot leader publishes the new heartbeat within its ~1s cadence;
+//   - a follower accepts a snapshot up to snapshotMaxAge old, and reads it on
+//     its own ~1s tick.
+//
+// That sums to about 4.5s, so a press no longer shows the pre-press mode for a
+// tick before flipping. It still stays short enough that a request nobody
+// applied (a lobby that quit between the read and the press) corrects itself
+// soon after. TestConductPendingWindowCoversSnapshotHop pins the budget.
+const conductPendingWindow = 4500 * time.Millisecond
 
 // conductOn reports whether a published mode means the conductor may move you.
 // Paused counts — it is conduct-on, merely idle this instant — so this is

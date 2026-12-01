@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,8 @@ import (
 // takes over. A head that finds the snapshot too old — the poller is wedged —
 // runs the same single exec itself, so the worst case is one exec per head per
 // tick instead of six, and the steady state is one per server.
+// TestPollExecBench (tmuxsnap_bench_test.go) re-measures the old poll against
+// the batched one on a private tmux server.
 //
 // tmux control mode (one persistent `tmux -C` per head) was the other way to
 // get rid of the execs, and was rejected: a control client must attach to a
@@ -65,8 +68,8 @@ const snapshotMaxAge = 1500 * time.Millisecond
 const snapshotFormatVersion = "2"
 
 // Section tags. Every line of the batched output starts with one, so the
-// continuation of a value containing a newline is dropped rather than misread
-// as another section's row.
+// continuation of a value containing a newline is normally dropped rather than
+// misread as another section's row.
 const (
 	snapTagFleet   = "F\t"
 	snapTagLineage = "L\t"
@@ -77,8 +80,8 @@ const (
 // snapPaneFormat is one row per pane on the server: enough to rebuild a
 // session-scoped listPanes listing for any head, plus the session name its
 // lineage needs and the defer mark its poll reads. The path is last because it
-// is the only field that may contain a tab (sanitizeDeferReason strips them
-// from the defer reason); SplitN keeps any tabs in it.
+// is the only field this tool lets contain a tab (sanitizeDeferReason flattens
+// tabs in the defer reason to spaces); SplitN keeps any tabs in it.
 func snapPaneFormat() string {
 	return snapTagPane + "#{pane_id}\t#{session_id}\t#{session_name}\t#{pane_dead}\t#{window_id}\t#{pane_current_command}\t" +
 		deferMarkFormat() + "\t#{pane_current_path}"
@@ -157,25 +160,45 @@ func parseSnapshot(out string) parsedSnapshot {
 	return p
 }
 
-// self finds selfPane's row.
-func (p parsedSnapshot) self(selfPane string) (snapPane, bool) {
+// self finds selfPane's row. list-panes -a prints a pane once per session
+// holding its window, so a window linked into several sessions (grouped
+// sessions, `tmux new -t`) gives the pane several rows. The row in
+// preferSession (a session id such as "$3", see tmuxSessionID) wins when there
+// is one; otherwise the first row does.
+func (p parsedSnapshot) self(selfPane, preferSession string) (snapPane, bool) {
+	var first snapPane
+	found := false
 	for _, r := range p.panes {
-		if r.id == selfPane {
+		if r.id != selfPane {
+			continue
+		}
+		if preferSession != "" && r.sessionID == preferSession {
 			return r, true
 		}
+		if !found {
+			first, found = r, true
+		}
 	}
-	return snapPane{}, false
+	return first, found
 }
 
-// paneListing rebuilds what `list-panes -s -t selfPane -f
-// '#{==:#{pane_dead},0}' -F "#{pane_id} #{window_id} #{pane_current_command}
-// #{pane_current_path}"` (listPanes in panemap.go) would print: the live panes of selfPane's session, in server order. "" when
-// selfPane is not on the server, as the real call's failure would be.
-func (p parsedSnapshot) paneListing(selfPane string) string {
-	me, ok := p.self(selfPane)
-	if !ok {
+// tmuxSessionID returns the id of the session this process was started in, as
+// tmux formats it ("$3"), from $TMUX ("socket,pid,N", where N is that
+// session's numeric id). "" when $TMUX carries no session field.
+func tmuxSessionID(tmuxEnv string) string {
+	f := strings.SplitN(tmuxEnv, ",", 3)
+	if len(f) < 3 || f[2] == "" {
 		return ""
 	}
+	if _, err := strconv.Atoi(f[2]); err != nil {
+		return ""
+	}
+	return "$" + f[2]
+}
+
+// paneListing rebuilds what listPanes (panemap.go) would print for selfPane:
+// the live panes of me's session, in server order.
+func (p parsedSnapshot) paneListing(me snapPane) string {
 	var b strings.Builder
 	for _, r := range p.panes {
 		if r.sessionID != me.sessionID || r.dead != "0" {
@@ -187,8 +210,9 @@ func (p parsedSnapshot) paneListing(selfPane string) string {
 }
 
 // headPoll is everything one head's poll reads from tmux, derived from a
-// snapshot. ok is false when the snapshot could not answer for this pane, and
-// every reader then behaves as it did on a failed tmux call.
+// snapshot. ok is false when the snapshot could not answer for this pane;
+// applyHeadPoll then marks every field as a failed read (see
+// dataMsg.conductMissed).
 type headPoll struct {
 	listing     string
 	conduct     string
@@ -199,13 +223,15 @@ type headPoll struct {
 	ok          bool
 }
 
-func (p parsedSnapshot) forPane(selfPane string) headPoll {
-	me, ok := p.self(selfPane)
+// forPane answers for selfPane, reading its row from preferSession when the
+// pane appears in several sessions (see self).
+func (p parsedSnapshot) forPane(selfPane, preferSession string) headPoll {
+	me, ok := p.self(selfPane, preferSession)
 	if !ok || me.sessionName == "" {
 		return headPoll{}
 	}
 	return headPoll{
-		listing:     p.paneListing(selfPane),
+		listing:     p.paneListing(me),
 		conduct:     p.conduct,
 		mark:        me.mark,
 		sessionName: me.sessionName,
@@ -227,13 +253,16 @@ func (p parsedSnapshot) forPane(selfPane string) headPoll {
 // value for up to snapshotMaxAge plus one poll interval after them: the
 // snapshot it reads may predate the write by up to snapshotMaxAge, and it
 // keeps what it read until its next poll.
+//
+// Only the defer mark needs this guard: the snapshot's fleet and lineage rows
+// are only consulted for other sessions, never read back for this one.
 var lastLocalTmuxWrite atomic.Int64
 
 // noteTmuxWrite records a local write; call it after the write returns.
 func noteTmuxWrite() { lastLocalTmuxWrite.Store(time.Now().UnixNano()) }
 
-// snapshotDir holds the lock and snapshot files, one pair per tmux server
-// (and per snapshotFormatVersion), plus gitstatuscache.go's shared git-*.json
+// snapshotDir holds the lock and snapshot files, one lock/snapshot pair per
+// snapshotKey (tmux server, format version and argv), plus gitstatuscache.go's shared git-*.json
 // status files. A variable so tests can point it at a temp dir.
 var snapshotDir = func() string {
 	home, err := os.UserHomeDir()
@@ -395,10 +424,15 @@ const snapshotFutureSlack = time.Second
 
 // snapshotUsable reports whether a follower may answer from s instead of
 // reading tmux: recent enough, not from the future, and not older than this
-// head's own last write.
+// head's own last write. A lastWrite more than snapshotFutureSlack in the
+// future is ignored: the clock stepped back after the write, and honouring it
+// would turn sharing off until the clock caught up.
 func snapshotUsable(s tmuxSnapshot, now time.Time, lastWrite int64) bool {
 	if age := now.Sub(s.At); age > snapshotMaxAge || age < -snapshotFutureSlack {
 		return false
+	}
+	if lastWrite > now.Add(snapshotFutureSlack).UnixNano() {
+		lastWrite = 0
 	}
 	return s.At.UnixNano() >= lastWrite
 }
@@ -409,6 +443,7 @@ func snapshotUsable(s tmuxSnapshot, now time.Time, lastWrite int64) bool {
 // directory is unusable, every head reads for itself — still one exec.
 func sharedPoll(ctx context.Context, selfPane string) headPoll {
 	dir, key := snapshotDir(), snapshotKey()
+	session := tmuxSessionID(os.Getenv("TMUX"))
 	shared := dir != "" && key != ""
 	if shared && tryLead(dir, key) {
 		s, ok := takeSnapshot(ctx)
@@ -416,11 +451,18 @@ func sharedPoll(ctx context.Context, selfPane string) headPoll {
 		if !ok {
 			return headPoll{}
 		}
-		return parseSnapshot(s.Out).forPane(selfPane)
+		// A defer write of ours that finished after the exec started may be
+		// missing from it. The snapshot is still published (it is valid for
+		// every other head), but this head keeps its last values for a tick
+		// rather than flash the old mark.
+		if s.At.UnixNano() < lastLocalTmuxWrite.Load() {
+			return headPoll{}
+		}
+		return parseSnapshot(s.Out).forPane(selfPane, session)
 	}
 	if shared {
 		if s, ok := readSnapshot(dir, key); ok && snapshotUsable(s, time.Now(), lastLocalTmuxWrite.Load()) {
-			if hp := parseSnapshot(s.Out).forPane(selfPane); hp.ok {
+			if hp := parseSnapshot(s.Out).forPane(selfPane, session); hp.ok {
 				return hp
 			}
 			// A pane the snapshot has not seen yet (this head started after
@@ -431,5 +473,5 @@ func sharedPoll(ctx context.Context, selfPane string) headPoll {
 	if !ok {
 		return headPoll{}
 	}
-	return parseSnapshot(s.Out).forPane(selfPane)
+	return parseSnapshot(s.Out).forPane(selfPane, session)
 }

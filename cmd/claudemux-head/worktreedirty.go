@@ -35,8 +35,9 @@ import (
 // marked session is outside a worktree and has not yet dirtied it. One
 // `git status` every few seconds on a repo the user is not otherwise touching
 // is cheap per head; heads looking at the same checkout share the answer
-// (gitstatuscache.go). The teardown gate probes at a similar cadence. The probe stops on
-// its own once the session enters a worktree or the warning latches.
+// (gitstatuscache.go). The teardown gate probes at a similar cadence. The
+// probe stops on its own once the session enters a worktree or the warning
+// latches.
 const mainDirtyProbeInterval = 5 * time.Second
 
 // mainDirtyMsg carries one probe's answer back to Update.

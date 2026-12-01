@@ -29,7 +29,7 @@ const snapFixture = "F\ts1\t100\tidle\t1\t\n" +
 	"stray line from a value with a newline\n"
 
 func TestParseSnapshotAnswersOneHead(t *testing.T) {
-	hp := parseSnapshot(snapFixture).forPane("%1")
+	hp := parseSnapshot(snapFixture).forPane("%1", "")
 	if !hp.ok {
 		t.Fatal("forPane(%1) not ok")
 	}
@@ -54,7 +54,7 @@ func TestParseSnapshotAnswersOneHead(t *testing.T) {
 		t.Errorf("s1 is a root, lineage = %+v", hp.lineage)
 	}
 
-	child := parseSnapshot(snapFixture).forPane("%4")
+	child := parseSnapshot(snapFixture).forPane("%4", "")
 	if len(child.lineage) != 1 || child.lineage[0].Session != "s1" {
 		t.Errorf("s2's lineage = %+v, want [s1]", child.lineage)
 	}
@@ -67,11 +67,72 @@ func TestParseSnapshotAnswersOneHead(t *testing.T) {
 }
 
 func TestParseSnapshotUnknownPaneIsAFailedRead(t *testing.T) {
-	if hp := parseSnapshot(snapFixture).forPane("%99"); hp.ok {
+	if hp := parseSnapshot(snapFixture).forPane("%99", ""); hp.ok {
 		t.Errorf("a pane the snapshot never saw must read as a failure, got %+v", hp)
 	}
-	if hp := parseSnapshot("").forPane("%1"); hp.ok {
+	if hp := parseSnapshot("").forPane("%1", ""); hp.ok {
 		t.Error("an empty snapshot must read as a failure")
+	}
+}
+
+// snapFixtureGrouped has session $5 (g1) and its grouped twin $6 (g2, made by
+// `tmux new -t g1`) sharing window @7, so list-panes -a prints %5 once per
+// session. $8 (g3) holds an unrelated pane. Only g2 sets a defer mark.
+const snapFixtureGrouped = "F\tg1\t500\tidle\t1\t\n" +
+	"F\tg2\t600\tidle\t1\t\n" +
+	"F\tg3\t700\tidle\t1\t\n" +
+	"L\tg1\t500\t\t\t\t\n" +
+	"L\tg2\t600\t\t\t\t\n" +
+	"L\tg3\t700\t\t\t\t\n" +
+	"P\t%5\t$5\tg1\t0\t@7\tclaude\t\t\t\t\t\t/a\n" +
+	"P\t%5\t$6\tg2\t0\t@7\tclaude\t1\tgrouped\tg3\t700\t\t/a\n" +
+	"P\t%6\t$8\tg3\t0\t@9\tzsh\t\t\t\t\t\t/b\n"
+
+// A pane in a window linked into two sessions answers from the session this
+// head was started in ($TMUX's third field), not whichever row came first.
+func TestForPanePrefersOwnSessionForLinkedPane(t *testing.T) {
+	snap := parseSnapshot(snapFixtureGrouped)
+	hp := snap.forPane("%5", "$6")
+	if !hp.ok || hp.sessionName != "g2" || hp.mark.Raw != "1" {
+		t.Errorf("forPane(%%5, $6) = session %q mark %+v, want g2's row", hp.sessionName, hp.mark)
+	}
+	if hp.listing != "%5 @7 claude /a\n" {
+		t.Errorf("listing = %q", hp.listing)
+	}
+	if hp := snap.forPane("%5", "$5"); hp.sessionName != "g1" || hp.mark.Raw != "" {
+		t.Errorf("forPane(%%5, $5) = session %q mark %+v, want g1's row", hp.sessionName, hp.mark)
+	}
+	// No preference, or one the pane is not in: the first row, as before.
+	for _, pref := range []string{"", "$8", "$99"} {
+		if hp := snap.forPane("%5", pref); !hp.ok || hp.sessionName != "g1" {
+			t.Errorf("forPane(%%5, %q) = session %q, want the first row (g1)", pref, hp.sessionName)
+		}
+	}
+}
+
+func TestTmuxSessionID(t *testing.T) {
+	cases := map[string]string{
+		"/tmp/tmux-501/default,123,6": "$6",
+		"/tmp/tmux-501/default,123,0": "$0",
+		"/tmp/tmux-501/default,123":   "",
+		"/tmp/tmux-501/default,123,":  "",
+		"/tmp/tmux-501/default,123,x": "",
+		"":                            "",
+	}
+	for env, want := range cases {
+		if got := tmuxSessionID(env); got != want {
+			t.Errorf("tmuxSessionID(%q) = %q, want %q", env, got, want)
+		}
+	}
+}
+
+// sharedPoll threads $TMUX's session through to forPane.
+func TestSharedPollUsesTmuxSession(t *testing.T) {
+	dir, _, _ := pollHarness(t)
+	runSnapshotTmux = func(context.Context) (string, error) { return snapFixtureGrouped, nil }
+	t.Setenv("TMUX", filepath.Join(dir, "sock")+",1,6")
+	if hp := sharedPoll(context.Background(), "%5"); !hp.ok || hp.sessionName != "g2" {
+		t.Errorf("sharedPoll(%%5) in session $6 = %q (ok=%v), want g2", hp.sessionName, hp.ok)
 	}
 }
 
@@ -139,6 +200,33 @@ func TestSharedPollLeaderPublishes(t *testing.T) {
 	}
 }
 
+// A defer write of this head's that finishes while the leader's exec is
+// running may be missing from that exec's output. The leader still publishes
+// (the snapshot is good for every other head) but reports a failed read for
+// itself, so it keeps its last values instead of flashing the old mark.
+func TestSharedPollLeaderSkipsSnapshotPredatingOwnWrite(t *testing.T) {
+	dir, key, _ := pollHarness(t)
+	runSnapshotTmux = func(context.Context) (string, error) {
+		time.Sleep(2 * time.Millisecond)
+		noteTmuxWrite() // lands after takeSnapshot stamped At
+		return snapFixture, nil
+	}
+	if hp := sharedPoll(context.Background(), "%1"); hp.ok {
+		t.Errorf("leader answered from a snapshot older than its own write: %+v", hp)
+	}
+	if _, ok := readSnapshot(dir, key); !ok {
+		t.Error("leader did not publish the snapshot for the other heads")
+	}
+	if !isLeader() {
+		t.Error("a published snapshot counted as a failed publish")
+	}
+	// The next tick's exec starts after the write and answers normally.
+	runSnapshotTmux = func(context.Context) (string, error) { return snapFixture, nil }
+	if hp := sharedPoll(context.Background(), "%1"); !hp.ok {
+		t.Error("leader poll after the write failed")
+	}
+}
+
 func TestSharedPollFollowerReadsSnapshot(t *testing.T) {
 	dir, key, execs := pollHarness(t)
 	holdLock(t, dir, key)
@@ -173,7 +261,9 @@ func TestSharedPollFollowerFallsBack(t *testing.T) {
 			writeSnapshot(dir, key, tmuxSnapshot{At: time.Now().Add(-2 * snapshotMaxAge), Out: snapFixture})
 		}},
 		{"snapshot predates own write", func(dir, key string) {
-			writeSnapshot(dir, key, tmuxSnapshot{At: time.Now().Add(-time.Second), Out: snapFixture})
+			// Fresh enough that only the own-write check can reject it.
+			writeSnapshot(dir, key, tmuxSnapshot{At: time.Now().Add(-50 * time.Millisecond), Out: snapFixture})
+			time.Sleep(2 * time.Millisecond)
 			noteTmuxWrite()
 		}},
 		{"pane newer than snapshot", func(dir, key string) {
@@ -185,6 +275,8 @@ func TestSharedPollFollowerFallsBack(t *testing.T) {
 			dir, key, _ := pollHarness(t)
 			holdLock(t, dir, key)
 			tc.setup(dir, key)
+			snapPath := filepath.Join(dir, key+".snap")
+			before, beforeErr := os.ReadFile(snapPath)
 			// The published snapshot has %1 deferred; tmux itself, now,
 			// says it is not. The fallback must answer with tmux's view.
 			execs := 0
@@ -198,6 +290,12 @@ func TestSharedPollFollowerFallsBack(t *testing.T) {
 			}
 			if hp.mark.Raw != "" {
 				t.Errorf("fallback mark = %+v, want the fresh exec's (undeferred), not the snapshot's", hp.mark)
+			}
+			// A follower's own read is never published.
+			after, afterErr := os.ReadFile(snapPath)
+			if (beforeErr == nil) != (afterErr == nil) || string(before) != string(after) {
+				t.Errorf("follower fallback changed the published snapshot: before %q (%v), after %q (%v)",
+					before, beforeErr, after, afterErr)
 			}
 		})
 	}
@@ -263,6 +361,8 @@ func TestSnapshotUsable(t *testing.T) {
 		{"slightly ahead (clock jitter)", now.Add(snapshotFutureSlack / 2), 0, true},
 		{"future-dated (clock stepped back)", now.Add(snapshotFutureSlack + time.Second), 0, false},
 		{"predates own write", now.Add(-time.Second), now.Add(-time.Second / 2).UnixNano(), false},
+		{"own write after the snapshot, within slack", now.Add(-time.Second), now.Add(snapshotFutureSlack / 2).UnixNano(), false},
+		{"own write far in the future (clock stepped back)", now.Add(-time.Second), now.Add(snapshotFutureSlack + time.Minute).UnixNano(), true},
 	}
 	for _, tc := range cases {
 		if got := snapshotUsable(tmuxSnapshot{At: tc.at}, now, tc.lastWrite); got != tc.want {
@@ -362,7 +462,7 @@ func TestSnapshotArgsAgainstRealTmux(t *testing.T) {
 
 	out := tm(snapshotArgs()...)
 	snap := parseSnapshot(out)
-	hp := snap.forPane(self)
+	hp := snap.forPane(self, "")
 	if !hp.ok {
 		t.Fatalf("forPane(%s) failed on:\n%s", self, out)
 	}
@@ -390,7 +490,7 @@ func TestSnapshotArgsAgainstRealTmux(t *testing.T) {
 	}
 
 	betaPane := strings.TrimSpace(tm("display-message", "-p", "-t", "beta:0.0", "#{pane_id}"))
-	beta := snap.forPane(betaPane)
+	beta := snap.forPane(betaPane, "")
 	if !beta.ok || beta.sessionName != "beta" {
 		t.Fatalf("forPane(%s) = %+v, want session beta", betaPane, beta)
 	}

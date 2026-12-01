@@ -91,16 +91,6 @@ func unsetConductOption() {
 	_ = exec.CommandContext(ctx, "tmux", "set-option", "-gu", conductOption).Run()
 }
 
-// readConductOption fetches the raw published value for the head's poll. -q
-// keeps a missing option to an empty string rather than an error.
-func readConductOption(ctx context.Context) string {
-	out, err := exec.CommandContext(ctx, "tmux", "show-option", "-gqv", conductOption).Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
 // Conduct-mode requests: the reverse direction of conductOption, and the only
 // way a head can change the mode. The lobby OWNS conduct mode and republishes
 // it every poll, so a head writing @claudemux_conducting directly would be
@@ -168,8 +158,9 @@ func requestConductToggleCmd(now time.Time) tea.Cmd {
 	}
 }
 
-// readConductRequestOption fetches the raw request for the lobby's poll, with
-// the same -q "missing is empty" handling as readConductOption.
+// readConductRequestOption fetches the raw request for the lobby's poll. -q
+// keeps a missing option to an empty string rather than an error. (The heads
+// read the conduct heartbeat itself from the shared snapshot, tmuxsnap.go.)
 func readConductRequestOption(ctx context.Context) string {
 	out, err := exec.CommandContext(ctx, "tmux", "show-option", "-gqv", conductRequestOption).Output()
 	if err != nil {

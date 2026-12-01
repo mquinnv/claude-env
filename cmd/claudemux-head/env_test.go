@@ -26,6 +26,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("XDG_CONFIG_HOME", xdg)
+	// The shared tmux poll's lock and snapshot stay out of the real
+	// ~/.claude/claudemux/poll, where a live head is the poller.
+	snapshotDir = func() string { return filepath.Join(xdg, "poll") }
 	code := m.Run()
 	os.RemoveAll(xdg)
 	os.Exit(code)

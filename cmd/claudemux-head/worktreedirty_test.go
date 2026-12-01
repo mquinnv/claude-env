@@ -68,6 +68,12 @@ func TestMainDirtyProbeAgainstRealGit(t *testing.T) {
 	dir := gitRepoWithJunk(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	// Back-to-back probes here are seconds closer than a head ever issues
+	// them; with sharing on, the second would get the first's answer by
+	// design (gitstatuscache_test.go covers that). Off, so git runs each time.
+	oldDir := snapshotDir
+	snapshotDir = func() string { return "" }
+	t.Cleanup(func() { snapshotDir = oldDir })
 
 	baseline, ok := mainStatusSnapshot(ctx, dir)
 	if !ok {

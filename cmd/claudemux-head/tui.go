@@ -1208,8 +1208,16 @@ func (m model) pollData() tea.Cmd {
 		activeJSONL := ""
 		claudePane := ""
 		claudeUnmapped := false
+		// One shared read answers every tmux question this poll asks; see
+		// tmuxsnap.go for why it is not six execs of our own.
+		var hp headPoll
+		if selfPane != "" {
+			cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
+			hp = sharedPoll(cctx, selfPane)
+			ccancel()
+		}
 		if follow {
-			mapped, cwd, pane, ok := mappedTranscript(selfPane, paneDir)
+			mapped, cwd, pane, ok := mappedTranscriptFrom(hp.listing, selfPane, paneDir)
 			claudePane = pane
 			claudeUnmapped = ok && mapped == ""
 			if next, via := followTarget(mapped, ok, jsonlPath, waitingSince, superseded, projectsDir); next != "" {
@@ -1226,13 +1234,11 @@ func (m model) pollData() tea.Cmd {
 		mark, markOK := deferMark{}, false
 		fleet, fleetOK := []fleetRow(nil), false
 		sessionName, lineage, lineageOK := "", []crumb(nil), false
-		if selfPane != "" {
-			cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
-			conductRaw = readConductOption(cctx)
-			mark, markOK = readDeferMark(cctx, selfPane)
-			sessionName, lineage, lineageOK = readLineage(cctx, selfPane)
-			fleet, fleetOK = readFleet(cctx)
-			ccancel()
+		if hp.ok {
+			conductRaw = hp.conduct
+			mark, markOK = hp.mark, true
+			sessionName, lineage, lineageOK = hp.sessionName, hp.lineage, true
+			fleet, fleetOK = hp.fleet, true
 		}
 		return dataMsg{
 			time:         time.Now(),

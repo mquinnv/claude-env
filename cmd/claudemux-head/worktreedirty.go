@@ -84,7 +84,7 @@ func mainDirtyProbeCmd(mainCheckout, baseline string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), teardownTmuxTimeout)
 		defer cancel()
-		current, ok := mainStatusSnapshot(ctx, mainCheckout)
+		current, ok := sharedMainStatus(ctx, mainCheckout, time.Now())
 		if !ok {
 			return mainDirtyMsg{}
 		}

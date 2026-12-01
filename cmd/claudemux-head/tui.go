@@ -550,9 +550,12 @@ type model struct {
 	// mainStatusBaseline is `git status --porcelain` of mainCheckout as it was
 	// when this head started; mainStatusBaselineOK says the snapshot was
 	// actually taken (no baseline means no warning, never "assume clean").
+	// mainStatusBaselineAt is when that snapshot started: shared answers
+	// older than it are not compared against it (see sharedMainStatus).
 	// mainDirtied latches once a probe sees a line the baseline lacked.
 	mainStatusBaseline   string
 	mainStatusBaselineOK bool
+	mainStatusBaselineAt time.Time
 	mainDirtied          bool
 	mainDirtyProbing     bool
 	mainDirtyProbeAt     time.Time
@@ -676,6 +679,7 @@ func newModel(cfg Config, jsonlPath, sessionID string, followActive bool) model 
 		// then; that loses a warning that was already showing, which is the
 		// same graceful degradation the worktree tab label accepts.
 		ctx, cancel := context.WithTimeout(context.Background(), teardownTmuxTimeout)
+		m.mainStatusBaselineAt = time.Now()
 		m.mainStatusBaseline, m.mainStatusBaselineOK = mainStatusSnapshot(ctx, m.mainCheckout)
 		cancel()
 	}
@@ -1742,7 +1746,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mainDirtyProbeDue(now) {
 			m.mainDirtyProbing = true
 			m.mainDirtyProbeAt = now
-			cmds = append(cmds, mainDirtyProbeCmd(m.mainCheckout, m.mainStatusBaseline))
+			cmds = append(cmds, mainDirtyProbeCmd(m.mainCheckout, m.mainStatusBaseline, m.mainStatusBaselineAt))
 		}
 		switch m.teardown {
 		case teardownSent:

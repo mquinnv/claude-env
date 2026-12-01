@@ -77,14 +77,15 @@ func dirtiedSince(baseline, current string) bool {
 }
 
 // mainDirtyProbeCmd re-reads the main checkout's status and compares it with
-// the startup baseline. A probe that cannot read the status reports not
+// the startup baseline, taken at baselineAt (shared answers older than that are
+// not used; see sharedMainStatus). A probe that cannot read the status reports not
 // dirtied: this feeds a warning, not a gate, and a warning on "I could not
 // tell" would be exactly the false accusation the baseline exists to avoid.
-func mainDirtyProbeCmd(mainCheckout, baseline string) tea.Cmd {
+func mainDirtyProbeCmd(mainCheckout, baseline string, baselineAt time.Time) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), teardownTmuxTimeout)
 		defer cancel()
-		current, ok := sharedMainStatus(ctx, mainCheckout, time.Now())
+		current, ok := sharedMainStatus(ctx, mainCheckout, baselineAt, time.Now())
 		if !ok {
 			return mainDirtyMsg{}
 		}

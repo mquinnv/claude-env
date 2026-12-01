@@ -40,15 +40,27 @@ import (
 // for untargeted commands.
 
 // snapshotMaxAge is how old a shared snapshot may be before a head stops
-// trusting it and polls tmux itself. Generous on purpose: the snapshot only
-// goes stale when the poller is slow, which happens when the machine is
-// loaded, and that is exactly when twenty heads falling back to their own
-// execs at once would hurt most.
-const snapshotMaxAge = 5 * time.Second
+// trusting it and polls tmux itself. It must stay well under
+// conductStaleAfter: the snapshot carries the lobby's conduct heartbeat, and
+// the heartbeat's age as a follower sees it is the snapshot's age plus up to
+// ~2s (the lobby's write cadence and the heartbeat's whole-second stamp). A
+// snapshot old enough to push that sum past conductStaleAfter would blink the
+// conduct chip off and drop space on a loaded machine. It also bounds how long
+// a stalled poller can go unnoticed: a leader whose whole poll is wedged (not
+// just failing) keeps its lock, and followers fall back to their own exec
+// once its last snapshot is this old.
+const snapshotMaxAge = 2 * time.Second
 
-// Section tags. Every line of the batched output starts with one, so a line
-// that does not (a value containing a newline) is dropped rather than
-// misread as another section's row.
+// snapshotFormatVersion is folded into snapshotKey, so the snapshot file's name
+// changes whenever its row layout does. During a rollout old and new heads
+// run side by side under one server; with distinct files each format elects
+// its own poller and nobody parses rows written by the other binary. Bump it
+// with any change to snapshotArgs, snapPaneFormat or the section tags.
+const snapshotFormatVersion = "2"
+
+// Section tags. Every line of the batched output starts with one, so the
+// continuation of a value containing a newline is dropped rather than misread
+// as another section's row.
 const (
 	snapTagFleet   = "F\t"
 	snapTagLineage = "L\t"
@@ -59,7 +71,8 @@ const (
 // snapPaneFormat is one row per pane on the server: enough to rebuild a
 // session-scoped listPanes listing for any head, plus the session name its
 // lineage needs and the defer mark its poll reads. The path is last because it
-// is the only field that may contain tabs or spaces.
+// is the only field that may contain a tab (sanitizeDeferReason strips them
+// from the defer reason); SplitN keeps any tabs in it.
 func snapPaneFormat() string {
 	return snapTagPane + "#{pane_id}\t#{session_id}\t#{session_name}\t#{pane_dead}\t#{window_id}\t#{pane_current_command}\t" +
 		deferMarkFormat() + "\t#{pane_current_path}"
@@ -94,8 +107,9 @@ type snapPane struct {
 	mark                                                      deferMark
 }
 
-// parsedSnapshot splits a snapshot's output into its sections, each in the
-// exact shape the per-head readers used to get from their own tmux calls.
+// parsedSnapshot splits a snapshot's output into its sections. fleet, lineage
+// and conduct keep the text the old per-command reads returned, so parseFleet
+// and parseLineage are reused unchanged; panes are parsed rows.
 type parsedSnapshot struct {
 	fleet, lineage string
 	conduct        string
@@ -200,13 +214,18 @@ func (p parsedSnapshot) forPane(selfPane string) headPoll {
 // poll reads back (the defer mark). A shared snapshot taken before that write
 // would show the old value and briefly undo it on screen, so such a snapshot
 // is not used; the head reads tmux itself instead. Unix nanoseconds.
+//
+// It is per-process: writes to this session's mark by another process (the
+// lobby, or the `defer` CLI) are not covered, and this head may show the old
+// value for up to one snapshot age (snapshotMaxAge) after them.
 var lastLocalTmuxWrite atomic.Int64
 
 // noteTmuxWrite records a local write; call it after the write returns.
 func noteTmuxWrite() { lastLocalTmuxWrite.Store(time.Now().UnixNano()) }
 
-// snapshotDir holds the lock and snapshot files, one pair per tmux server.
-// A variable so tests can point it at a temp dir.
+// snapshotDir holds the lock and snapshot files, one pair per tmux server
+// (and per snapshotFormatVersion), plus gitstatuscache.go's shared git-*.json
+// status files. A variable so tests can point it at a temp dir.
 var snapshotDir = func() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -215,30 +234,69 @@ var snapshotDir = func() string {
 	return filepath.Join(home, ".claude", "claudemux", "poll")
 }
 
-// snapshotKey names this process's tmux server: a hash of the socket path in
-// $TMUX, so heads on different servers (-L sockets) never share answers. ""
-// outside tmux, which disables sharing.
+// snapshotKey names this process's tmux server: a hash of the socket path and
+// server pid in $TMUX ("socket,pid,session"), so heads on different servers
+// (-L sockets) never share answers, and a server restarted on the same socket
+// (which reuses pane ids) never answers from the dead server's snapshot. The
+// session index is left out: every session on the server shares one poller.
+// snapshotFormatVersion is folded in too (see there). "" outside tmux, which
+// disables sharing.
 func snapshotKey() string {
 	tm := os.Getenv("TMUX")
 	if tm == "" {
 		return ""
 	}
-	sock, _, _ := strings.Cut(tm, ",")
-	sum := sha256.Sum256([]byte(sock))
+	f := strings.SplitN(tm, ",", 3)
+	server := f[0]
+	if len(f) > 1 {
+		server += "," + f[1]
+	}
+	sum := sha256.Sum256([]byte("v" + snapshotFormatVersion + "\x00" + server))
 	return hex.EncodeToString(sum[:8])
 }
 
 // pollerState is this process's side of the election. The lock fd is kept
-// open for the life of the process once won: closing it would release it.
+// open while this process leads: closing it releases the lock. failures
+// counts consecutive ticks on which the leader published nothing.
 var pollerState struct {
-	mu     sync.Mutex
-	leader bool
-	lockFD *os.File
+	mu       sync.Mutex
+	leader   bool
+	lockFD   *os.File
+	failures int
+}
+
+// leaderMaxFailures is how many publishes in a row a leader may fail (its tmux
+// exec or its snapshot write) before it resigns. Without it a leader that
+// cannot publish would hold the lock forever and every follower would fall
+// back to its own exec on every tick. A leader whose poll is wedged outright
+// never reaches this count; snapshotMaxAge's fallback covers that case.
+const leaderMaxFailures = 3
+
+// notePublish records whether this tick's leader publish worked, resigning
+// leadership after leaderMaxFailures failures in a row so another head can
+// take over. The resigning head competes for the lock again on its next tick
+// like any follower.
+func notePublish(ok bool) {
+	pollerState.mu.Lock()
+	defer pollerState.mu.Unlock()
+	if ok {
+		pollerState.failures = 0
+		return
+	}
+	pollerState.failures++
+	if pollerState.failures < leaderMaxFailures {
+		return
+	}
+	if pollerState.lockFD != nil {
+		pollerState.lockFD.Close()
+	}
+	pollerState.leader, pollerState.lockFD, pollerState.failures = false, nil, 0
 }
 
 // tryLead reports whether this process is (now) the poller for key. Cheap
-// enough to call every tick: one open and one non-blocking flock while a
-// follower, nothing at all once leader.
+// enough to call every tick: while a follower, one MkdirAll (a stat once the
+// directory exists), one open and one non-blocking flock; nothing at all once
+// leader.
 func tryLead(dir, key string) bool {
 	pollerState.mu.Lock()
 	defer pollerState.mu.Unlock()
@@ -278,25 +336,27 @@ func takeSnapshot(ctx context.Context) (tmuxSnapshot, bool) {
 }
 
 // writeSnapshot publishes s atomically: a reader sees the old file or the new
-// one, never half of either.
-func writeSnapshot(dir, key string, s tmuxSnapshot) {
+// one, never half of either. It reports whether the new file is in place.
+func writeSnapshot(dir, key string, s tmuxSnapshot) bool {
 	data, err := json.Marshal(s)
 	if err != nil {
-		return
+		return false
 	}
 	tmp, err := os.CreateTemp(dir, key+".snap.*")
 	if err != nil {
-		return
+		return false
 	}
 	_, werr := tmp.Write(data)
 	cerr := tmp.Close()
 	if werr != nil || cerr != nil {
 		os.Remove(tmp.Name())
-		return
+		return false
 	}
 	if err := os.Rename(tmp.Name(), filepath.Join(dir, key+".snap")); err != nil {
 		os.Remove(tmp.Name())
+		return false
 	}
+	return true
 }
 
 func readSnapshot(dir, key string) (tmuxSnapshot, bool) {
@@ -311,10 +371,16 @@ func readSnapshot(dir, key string) (tmuxSnapshot, bool) {
 	return s, true
 }
 
+// snapshotFutureSlack is how far past now a snapshot's stamp may be before it
+// is distrusted. A stamp well in the future means the wall clock stepped back
+// since it was taken, so its age can no longer be judged.
+const snapshotFutureSlack = time.Second
+
 // snapshotUsable reports whether a follower may answer from s instead of
-// reading tmux: recent enough, and not older than this head's own last write.
+// reading tmux: recent enough, not from the future, and not older than this
+// head's own last write.
 func snapshotUsable(s tmuxSnapshot, now time.Time, lastWrite int64) bool {
-	if now.Sub(s.At) > snapshotMaxAge {
+	if age := now.Sub(s.At); age > snapshotMaxAge || age < -snapshotFutureSlack {
 		return false
 	}
 	return s.At.UnixNano() >= lastWrite
@@ -329,10 +395,10 @@ func sharedPoll(ctx context.Context, selfPane string) headPoll {
 	shared := dir != "" && key != ""
 	if shared && tryLead(dir, key) {
 		s, ok := takeSnapshot(ctx)
+		notePublish(ok && writeSnapshot(dir, key, s))
 		if !ok {
 			return headPoll{}
 		}
-		writeSnapshot(dir, key, s)
 		return parseSnapshot(s.Out).forPane(selfPane)
 	}
 	if shared {

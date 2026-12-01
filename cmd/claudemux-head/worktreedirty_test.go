@@ -84,7 +84,7 @@ func TestMainDirtyProbeAgainstRealGit(t *testing.T) {
 	}
 
 	// Nothing has changed: the pre-existing junk must not be reported.
-	if msg := mainDirtyProbeCmd(dir, baseline)().(mainDirtyMsg); msg.dirtied {
+	if msg := mainDirtyProbeCmd(dir, baseline, time.Time{})().(mainDirtyMsg); msg.dirtied {
 		t.Error("probe reported dirt with nothing changed since the baseline")
 	}
 
@@ -92,7 +92,7 @@ func TestMainDirtyProbeAgainstRealGit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "plan.md"), []byte("steps\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if msg := mainDirtyProbeCmd(dir, baseline)().(mainDirtyMsg); !msg.dirtied {
+	if msg := mainDirtyProbeCmd(dir, baseline, time.Time{})().(mainDirtyMsg); !msg.dirtied {
 		t.Error("probe missed a new untracked file in the main checkout")
 	}
 
@@ -102,7 +102,7 @@ func TestMainDirtyProbeAgainstRealGit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir2, "README.md"), []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if msg := mainDirtyProbeCmd(dir2, baseline2)().(mainDirtyMsg); !msg.dirtied {
+	if msg := mainDirtyProbeCmd(dir2, baseline2, time.Time{})().(mainDirtyMsg); !msg.dirtied {
 		t.Error("probe missed a modified tracked file in the main checkout")
 	}
 }
@@ -119,7 +119,7 @@ func TestMainDirtyProbeUnreadableIsSilent(t *testing.T) {
 	if _, ok := mainStatusSnapshot(ctx, t.TempDir()); ok {
 		t.Error("snapshot of a non-repo reported ok")
 	}
-	if msg := mainDirtyProbeCmd(t.TempDir(), "")().(mainDirtyMsg); msg.dirtied {
+	if msg := mainDirtyProbeCmd(t.TempDir(), "", time.Time{})().(mainDirtyMsg); msg.dirtied {
 		t.Error("probe of a non-repo reported dirt")
 	}
 }

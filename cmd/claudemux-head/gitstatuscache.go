@@ -15,14 +15,15 @@ import (
 // worktree. Most sessions share a handful of main checkouts, so twenty heads
 // meant twenty `git status` runs on the same few repos every five seconds
 // (~8 git execs/s measured 2026-12-01), each one rescanning the whole tree.
-// The answer is the same for every head looking at a checkout, so the first
-// head to need it runs git and leaves the result here for the others.
+// The answer is the same for every head looking at a checkout, so a head that
+// finds no recent answer runs git and writes the result to
+// snapshotDir()/git-<hash>.json, and heads probing within the interval reuse
+// it. There is no lock: heads that miss at the same moment may each run git.
 
-// headStart bounds which shared answers a head may use. Each head compares
-// against the baseline it took at startup, and an answer from BEFORE that
-// baseline could show a file someone cleaned up in between, which the
-// comparison would then call new dirt.
-var headStart = time.Now()
+// gitStatusClockSkew is how far in the future a shared answer may be stamped
+// and still count. Beyond that the wall clock has stepped back, and trusting
+// the entry would freeze every head on it until the clock caught up.
+const gitStatusClockSkew = time.Second
 
 type gitStatusEntry struct {
 	At     time.Time `json:"at"`
@@ -38,16 +39,20 @@ func gitStatusCachePath(dir string) string {
 	return filepath.Join(base, "git-"+hex.EncodeToString(sum[:8])+".json")
 }
 
-// sharedMainStatus is mainStatusSnapshot, answered from another head's run when
-// that run is newer than mainDirtyProbeInterval and than this head's start. A
-// fresh run is published for the others; a failed one never is.
-func sharedMainStatus(ctx context.Context, dir string, now time.Time) (string, bool) {
+// sharedMainStatus is mainStatusSnapshot, answered from a recent shared run
+// (this head's or another's) younger than mainDirtyProbeInterval and not older
+// than since. since is when the caller's baseline was taken: each head
+// compares against its own baseline, and an answer from BEFORE that baseline
+// could show a file someone cleaned up in between, which the comparison would
+// then call new dirt. A fresh run is published for the others; a failed one
+// never is.
+func sharedMainStatus(ctx context.Context, dir string, since, now time.Time) (string, bool) {
 	path := gitStatusCachePath(dir)
 	if path != "" && dir != "" {
 		if data, err := os.ReadFile(path); err == nil {
 			var e gitStatusEntry
-			if json.Unmarshal(data, &e) == nil && !e.At.Before(headStart) &&
-				now.Sub(e.At) < mainDirtyProbeInterval {
+			if json.Unmarshal(data, &e) == nil && !e.At.Before(since) &&
+				now.Sub(e.At) < mainDirtyProbeInterval && e.At.Sub(now) <= gitStatusClockSkew {
 				return e.Status, true
 			}
 		}

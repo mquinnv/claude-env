@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -143,7 +145,17 @@ func TestSharedPollFollowerReadsSnapshot(t *testing.T) {
 	}
 }
 
+// snapFixtureUndeferred is snapFixture with %1's defer mark cleared: what a
+// fallback exec returns in the tests that must tell fresh data from the
+// published snapshot's.
+var snapFixtureUndeferred = strings.Replace(snapFixture,
+	"P\t%1\t$1\ts1\t0\t@1\tclaudemux-head\t1\twaiting on s2\ts2\t200\t1\t",
+	"P\t%1\t$1\ts1\t0\t@1\tclaudemux-head\t\t\t\t\t\t", 1)
+
 func TestSharedPollFollowerFallsBack(t *testing.T) {
+	if snapFixtureUndeferred == snapFixture {
+		t.Fatal("snapFixtureUndeferred did not change %1's mark")
+	}
 	cases := []struct {
 		name  string
 		setup func(dir, key string)
@@ -162,16 +174,112 @@ func TestSharedPollFollowerFallsBack(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, key, execs := pollHarness(t)
+			dir, key, _ := pollHarness(t)
 			holdLock(t, dir, key)
 			tc.setup(dir, key)
-			if hp := sharedPoll(context.Background(), "%1"); !hp.ok {
+			// The published snapshot has %1 deferred; tmux itself, now,
+			// says it is not. The fallback must answer with tmux's view.
+			execs := 0
+			runSnapshotTmux = func(context.Context) (string, error) { execs++; return snapFixtureUndeferred, nil }
+			hp := sharedPoll(context.Background(), "%1")
+			if !hp.ok {
 				t.Fatal("fallback poll failed")
 			}
-			if *execs != 1 {
-				t.Errorf("fallback ran %d execs, want exactly 1", *execs)
+			if execs != 1 {
+				t.Errorf("fallback ran %d execs, want exactly 1", execs)
+			}
+			if hp.mark.Raw != "" {
+				t.Errorf("fallback mark = %+v, want the fresh exec's (undeferred), not the snapshot's", hp.mark)
 			}
 		})
+	}
+}
+
+func TestSharedPollLeaderResignsAfterFailedPublishes(t *testing.T) {
+	dir, key, _ := pollHarness(t)
+	published := tmuxSnapshot{At: time.Now().Add(-time.Second).Round(0), Out: snapFixture}
+	if !writeSnapshot(dir, key, published) {
+		t.Fatal("seeding the snapshot failed")
+	}
+	runSnapshotTmux = func(context.Context) (string, error) { return "", errors.New("tmux wedged") }
+	for i := 1; i <= leaderMaxFailures; i++ {
+		if hp := sharedPoll(context.Background(), "%1"); hp.ok {
+			t.Fatalf("poll %d: a failed exec must read as a failure", i)
+		}
+		pollerState.mu.Lock()
+		leader := pollerState.leader
+		pollerState.mu.Unlock()
+		if want := i < leaderMaxFailures; leader != want {
+			t.Fatalf("after %d failed publishes leader = %v, want %v", i, leader, want)
+		}
+	}
+	// The lock is free: another head (a separate open file) can take it.
+	holdLock(t, dir, key)
+	got, ok := readSnapshot(dir, key)
+	if !ok || got.Out != published.Out || !got.At.Equal(published.At) {
+		t.Errorf("a failed leader exec overwrote the published snapshot: %+v", got)
+	}
+}
+
+func TestSnapshotKey(t *testing.T) {
+	key := func(tm string) string {
+		t.Setenv("TMUX", tm)
+		return snapshotKey()
+	}
+	base := key("/tmp/tmux-501/default,123,0")
+	if base == "" {
+		t.Fatal("key inside tmux is empty")
+	}
+	if got := key("/tmp/tmux-501/default,123,7"); got != base {
+		t.Errorf("another session on the same server got key %q, want %q", got, base)
+	}
+	if got := key("/tmp/tmux-501/default,456,0"); got == base {
+		t.Error("a restarted server (new pid, same socket) shares the old server's key")
+	}
+	if got := key("/tmp/tmux-501/other,123,0"); got == base {
+		t.Error("a different socket shares the key")
+	}
+	if got := key(""); got != "" {
+		t.Errorf("outside tmux key = %q, want empty", got)
+	}
+}
+
+func TestSnapshotUsable(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name      string
+		at        time.Time
+		lastWrite int64
+		want      bool
+	}{
+		{"fresh", now.Add(-time.Second), 0, true},
+		{"stale", now.Add(-snapshotMaxAge - time.Millisecond), 0, false},
+		{"slightly ahead (clock jitter)", now.Add(snapshotFutureSlack / 2), 0, true},
+		{"future-dated (clock stepped back)", now.Add(snapshotFutureSlack + time.Second), 0, false},
+		{"predates own write", now.Add(-time.Second), now.Add(-time.Second / 2).UnixNano(), false},
+	}
+	for _, tc := range cases {
+		if got := snapshotUsable(tmuxSnapshot{At: tc.at}, now, tc.lastWrite); got != tc.want {
+			t.Errorf("%s: usable = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The conduct heartbeat reaches a follower inside the snapshot, so a follower
+// sees it as old as the snapshot plus the lobby's ~2s of cadence and rounding.
+// A usable snapshot must never make a live heartbeat look expired.
+func TestSnapshotMaxAgeLeavesConductHeadroom(t *testing.T) {
+	if snapshotMaxAge+2*time.Second >= conductStaleAfter {
+		t.Errorf("snapshotMaxAge %v + 2s >= conductStaleAfter %v: followers would drop a live conduct heartbeat",
+			snapshotMaxAge, conductStaleAfter)
+	}
+}
+
+// parseSnapshot splits a pane row into 12 fields assuming deferMarkFormat
+// prints exactly five.
+func TestDeferMarkFormatHasFiveFields(t *testing.T) {
+	if n := strings.Count(deferMarkFormat(), "\t"); n != 4 {
+		t.Errorf("deferMarkFormat has %d tabs, want 4 (5 fields); update parseSnapshot's split", n)
 	}
 }
 
@@ -220,18 +328,45 @@ func TestSnapshotArgsAgainstRealTmux(t *testing.T) {
 	tm("new-session", "-d", "-s", "beta", "sleep 600")
 	tm("set-option", "-g", conductOption, "conducting 42")
 	tm("set-option", "-t", "beta", parentOption, "alpha")
+	tm("set-option", "-t", "beta", parentCreatedOption,
+		strings.TrimSpace(tm("display-message", "-p", "-t", "alpha", "#{session_created}")))
 	self := strings.TrimSpace(tm("display-message", "-p", "-t", "alpha:0.0", "#{pane_id}"))
+	// Every defer field distinct, so a field-order slip shows up.
 	tm("set-option", "-p", "-t", self, deferOption, "1")
 	tm("set-option", "-p", "-t", self, deferReasonOption, "a reason")
+	tm("set-option", "-p", "-t", self, deferOnOption, "beta")
+	tm("set-option", "-p", "-t", self, deferOnCreatedOption, "12345")
+	tm("set-option", "-p", "-t", self, deferOnSeenOption, "1")
+
+	// A dead pane in self's session, kept on screen by remain-on-exit, which
+	// the listing must filter out just as list-panes -f does.
+	tm("set-option", "-wg", "remain-on-exit", "on")
+	dead := strings.TrimSpace(tm("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "alpha:", "true"))
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if strings.TrimSpace(tm("display-message", "-p", "-t", dead, "#{pane_dead}")) == "1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pane %s never died", dead)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	out := tm(snapshotArgs()...)
-	hp := parseSnapshot(out).forPane(self)
+	snap := parseSnapshot(out)
+	hp := snap.forPane(self)
 	if !hp.ok {
 		t.Fatalf("forPane(%s) failed on:\n%s", self, out)
 	}
 	if want := tm("list-panes", "-s", "-t", self, "-f", "#{==:#{pane_dead},0}",
 		"-F", "#{pane_id} #{window_id} #{pane_current_command} #{pane_current_path}"); hp.listing != want {
 		t.Errorf("listing = %q, list-panes says %q", hp.listing, want)
+	}
+	if strings.Contains(hp.listing, dead+" ") {
+		t.Errorf("listing %q includes dead pane %s", hp.listing, dead)
+	}
+	if hp.mark.Link.On != "beta" || hp.mark.Link.Created != "12345" || !hp.mark.Seen || hp.mark.Reason != "a reason" {
+		t.Errorf("mark = %+v, want every defer field in its place", hp.mark)
 	}
 	if want := strings.TrimSpace(tm("show-option", "-gqv", conductOption)); hp.conduct != want {
 		t.Errorf("conduct = %q, show-option says %q", hp.conduct, want)
@@ -242,7 +377,20 @@ func TestSnapshotArgsAgainstRealTmux(t *testing.T) {
 	if hp.sessionName != "alpha" {
 		t.Errorf("sessionName = %q", hp.sessionName)
 	}
-	if want := parseFleet(tm("list-sessions", "-F", fleetFormat)); len(hp.fleet) != len(want) {
+	if want := parseFleet(tm("list-sessions", "-F", fleetFormat)); !reflect.DeepEqual(hp.fleet, want) {
 		t.Errorf("fleet = %+v, list-sessions says %+v", hp.fleet, want)
+	}
+
+	betaPane := strings.TrimSpace(tm("display-message", "-p", "-t", "beta:0.0", "#{pane_id}"))
+	beta := snap.forPane(betaPane)
+	if !beta.ok || beta.sessionName != "beta" {
+		t.Fatalf("forPane(%s) = %+v, want session beta", betaPane, beta)
+	}
+	want := parseLineage(tm("list-sessions", "-F", lineageFormat), "beta")
+	if len(want) == 0 {
+		t.Fatal("beta has no lineage; the parent link setup is wrong")
+	}
+	if !reflect.DeepEqual(beta.lineage, want) {
+		t.Errorf("beta lineage = %+v, list-sessions says %+v", beta.lineage, want)
 	}
 }

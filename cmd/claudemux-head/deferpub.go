@@ -293,9 +293,10 @@ func setDeferReasonCmd(target, reason string) tea.Cmd {
 	return deferWriteCmd(deferReasonArgs(target, reason))
 }
 
-// deferMarkFormat is the display-message format parseDeferMark reads. One
-// definition, so the head's poll and `claudemux-head defer` can never disagree
-// on the field order.
+// deferMarkFormat is the format parseDeferMark reads. It has two readers:
+// `claudemux-head defer`'s display-message, and the shared poll's list-panes
+// rows (snapPaneFormat in tmuxsnap.go) that embed it. One definition, so the
+// two can never disagree on the field order.
 func deferMarkFormat() string {
 	return "#{" + deferOption + "}\t#{" + deferReasonOption + "}\t#{" + deferOnOption + "}\t#{" +
 		deferOnCreatedOption + "}\t#{" + deferOnSeenOption + "}"

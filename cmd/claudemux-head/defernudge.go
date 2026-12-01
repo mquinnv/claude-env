@@ -221,6 +221,9 @@ func deferReleaseCmd(selfPane, paneDir, text string, nudge bool) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), teardownTmuxTimeout)
 		defer cancel()
 		err := exec.CommandContext(ctx, "tmux", deferArgs(selfPane, false, "")...).Run()
+		// The poll must not trust a shared snapshot taken before this clear,
+		// or the DEFER chip would briefly come back.
+		noteTmuxWrite()
 		return deferReleasedMsg{nudged: nudged, cleared: err == nil}
 	}
 }

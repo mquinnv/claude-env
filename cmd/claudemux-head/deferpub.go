@@ -170,6 +170,7 @@ var deferTmuxRun = func(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = exec.CommandContext(ctx, "tmux", args...).Run()
+	noteTmuxWrite()
 }
 
 // deferWriteCmd fires one defer write, fire-and-forget: nothing reads its
@@ -271,6 +272,7 @@ func undeferCmd(target, claudePane, name, message string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = exec.CommandContext(ctx, "tmux", args...).Run()
+		noteTmuxWrite()
 		return undeferDoneMsg{name: name, sent: true}
 	}
 }
@@ -291,26 +293,16 @@ func setDeferReasonCmd(target, reason string) tea.Cmd {
 	return deferWriteCmd(deferReasonArgs(target, reason))
 }
 
-// readDeferMark fetches the whole mark for the head's poll in one tmux call.
-// ok is false when the read failed: a failed read must stay distinguishable
-// from an unset mark, because the link logic may never treat it as evidence.
-func readDeferMark(ctx context.Context, target string) (deferMark, bool) {
-	out, err := exec.CommandContext(ctx, "tmux", "display-message", "-p", "-t", target, deferMarkFormat()).Output()
-	if err != nil {
-		return deferMark{}, false
-	}
-	return parseDeferMark(string(out)), true
-}
-
-// deferMarkFormat is the display-message format parseDeferMark reads. One
-// definition, so the head's poll and `claudemux-head defer` can never disagree
-// on the field order.
+// deferMarkFormat is the format parseDeferMark reads. It has two readers:
+// `claudemux-head defer`'s display-message, and the shared poll's list-panes
+// rows (snapPaneFormat in tmuxsnap.go) that embed it. One definition, so the
+// two can never disagree on the field order.
 func deferMarkFormat() string {
 	return "#{" + deferOption + "}\t#{" + deferReasonOption + "}\t#{" + deferOnOption + "}\t#{" +
 		deferOnCreatedOption + "}\t#{" + deferOnSeenOption + "}"
 }
 
-// parseDeferMark splits readDeferMark's tab-separated line. An unset option
+// parseDeferMark splits a deferMarkFormat line. An unset option
 // expands to an empty field, so missing trailing fields are the zero value.
 func parseDeferMark(out string) deferMark {
 	f := strings.Split(strings.TrimRight(out, "\n"), "\t")

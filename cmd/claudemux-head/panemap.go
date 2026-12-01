@@ -98,9 +98,11 @@ func listPanes(self string) string {
 	if self == "" {
 		return ""
 	}
-	// The poll loop calls this every second; a wedged tmux server must never
-	// hang it. Bound the subprocess with a hard deadline and treat a timeout
-	// like any other failure to shell out.
+	// Callers run inside tea.Cmds (teardown, shell split, reboot, defer
+	// nudge), so a wedged tmux server must never hang them. The
+	// 1 Hz poll does not call this; it rebuilds the same listing from the
+	// shared snapshot (tmuxsnap.go). Bound the subprocess with a hard deadline
+	// and treat a timeout like any other failure to shell out.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "tmux", "list-panes", "-s", "-t", self,
@@ -286,7 +288,12 @@ func readPaneRecord(dir, paneID string) (paneMap, bool) {
 //     false. Teardown types into this pane, so it must be the same one whose
 //     transcript is followed.
 func mappedTranscript(selfPane, dir string) (string, string, string, bool) {
-	listing := listPanes(selfPane)
+	return mappedTranscriptFrom(listPanes(selfPane), selfPane, dir)
+}
+
+// mappedTranscriptFrom is mappedTranscript over a listing already in hand: the
+// poll's comes from the shared snapshot (tmuxsnap.go), not an exec of its own.
+func mappedTranscriptFrom(listing, selfPane, dir string) (string, string, string, bool) {
 	if listing == "" {
 		return "", "", "", false
 	}

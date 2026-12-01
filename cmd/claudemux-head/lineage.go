@@ -96,25 +96,6 @@ func parseLineage(listing, self string) []crumb {
 	return chain
 }
 
-// readLineage resolves selfPane's session name and its ancestors. ok is false
-// when tmux could not be read, so the caller keeps the chain it already has
-// rather than blanking the breadcrumb over one failed poll.
-func readLineage(ctx context.Context, selfPane string) (self string, chain []crumb, ok bool) {
-	out, err := exec.CommandContext(ctx, "tmux", "display-message", "-p", "-t", selfPane, "#{session_name}").Output()
-	if err != nil {
-		return "", nil, false
-	}
-	self = strings.TrimSpace(string(out))
-	if self == "" {
-		return "", nil, false
-	}
-	listing, err := exec.CommandContext(ctx, "tmux", "list-sessions", "-F", lineageFormat).Output()
-	if err != nil {
-		return "", nil, false
-	}
-	return self, parseLineage(string(listing), self), true
-}
-
 // breadcrumbText is the state line's project part. With no ancestors it is the
 // plain badge, unchanged — including nothing at all for a project without an
 // emoji. A deep chain keeps its root and the immediate parent and elides the

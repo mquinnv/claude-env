@@ -91,16 +91,6 @@ func unsetConductOption() {
 	_ = exec.CommandContext(ctx, "tmux", "set-option", "-gu", conductOption).Run()
 }
 
-// readConductOption fetches the raw published value for the head's poll. -q
-// keeps a missing option to an empty string rather than an error.
-func readConductOption(ctx context.Context) string {
-	out, err := exec.CommandContext(ctx, "tmux", "show-option", "-gqv", conductOption).Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
 // Conduct-mode requests: the reverse direction of conductOption, and the only
 // way a head can change the mode. The lobby OWNS conduct mode and republishes
 // it every poll, so a head writing @claudemux_conducting directly would be
@@ -168,8 +158,9 @@ func requestConductToggleCmd(now time.Time) tea.Cmd {
 	}
 }
 
-// readConductRequestOption fetches the raw request for the lobby's poll, with
-// the same -q "missing is empty" handling as readConductOption.
+// readConductRequestOption fetches the raw request for the lobby's poll. -q
+// keeps a missing option to an empty string rather than an error. (The heads
+// read the conduct heartbeat itself from the shared snapshot, tmuxsnap.go.)
 func readConductRequestOption(ctx context.Context) string {
 	out, err := exec.CommandContext(ctx, "tmux", "show-option", "-gqv", conductRequestOption).Output()
 	if err != nil {
@@ -178,12 +169,24 @@ func readConductRequestOption(ctx context.Context) string {
 	return strings.TrimSpace(string(out))
 }
 
-// conductPendingWindow bounds a head's optimistic flip after space. Three
-// seconds covers the round trip in the bad case — this head's poll, the
-// lobby's, and a slow tmux on each — while staying short enough that a request
-// nobody applied (a lobby that quit between the read and the press) corrects
-// itself before the user has read the chip twice.
-const conductPendingWindow = 3 * time.Second
+// conductPendingWindow bounds a head's optimistic flip after space. It must
+// outlast the worst-case round trip from the press to a follower seeing the
+// answer, which now runs through the shared snapshot (tmuxsnap.go):
+//   - the lobby picks the request up on its next ~1s poll, plus that poll's
+//     own time against a slow tmux;
+//   - the snapshot leader publishes the new heartbeat within its ~1s cadence;
+//   - a follower accepts a snapshot up to snapshotMaxAge old, and reads it on
+//     its own ~1s tick.
+//
+// 4.5s is a conservative sum of those four terms. They overlap: a follower
+// reads the newest file, so the leader's cadence already sits inside the
+// snapshot age, and that double-counted second is the slack that covers the
+// lobby poll's own time against a slow tmux. The window is long enough that the
+// chip does not show the pre-press mode before the answer arrives, and still
+// short enough that a request nobody applied (a lobby that quit between the
+// read and the press) corrects itself soon after.
+// TestConductPendingWindowCoversSnapshotHop pins the budget.
+const conductPendingWindow = 4500 * time.Millisecond
 
 // conductOn reports whether a published mode means the conductor may move you.
 // Paused counts — it is conduct-on, merely idle this instant — so this is

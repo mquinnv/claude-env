@@ -34,8 +34,10 @@ import (
 // mainDirtyProbeInterval is how often the main checkout is re-read while a
 // marked session is outside a worktree and has not yet dirtied it. One
 // `git status` every few seconds on a repo the user is not otherwise touching
-// is cheap; the teardown gate probes at a similar cadence. The probe stops on
-// its own once the session enters a worktree or the warning latches.
+// is cheap per head; heads looking at the same checkout share the answer
+// (gitstatuscache.go). The teardown gate probes at a similar cadence. The
+// probe stops on its own once the session enters a worktree or the warning
+// latches.
 const mainDirtyProbeInterval = 5 * time.Second
 
 // mainDirtyMsg carries one probe's answer back to Update.
@@ -45,6 +47,7 @@ type mainDirtyMsg struct{ dirtied bool }
 // any failure — git missing, not a repo, timeout — and a caller must then
 // treat the baseline as unavailable rather than as "clean": an empty baseline
 // would make every pre-existing untracked file look like the session's doing.
+// Changing its git arguments or output shape means bumping gitStatusFormatVersion.
 func mainStatusSnapshot(ctx context.Context, dir string) (status string, ok bool) {
 	if dir == "" {
 		return "", false
@@ -77,14 +80,15 @@ func dirtiedSince(baseline, current string) bool {
 }
 
 // mainDirtyProbeCmd re-reads the main checkout's status and compares it with
-// the startup baseline. A probe that cannot read the status reports not
+// the startup baseline, taken at baselineAt (shared answers older than that are
+// not used; see sharedMainStatus). A probe that cannot read the status reports not
 // dirtied: this feeds a warning, not a gate, and a warning on "I could not
 // tell" would be exactly the false accusation the baseline exists to avoid.
-func mainDirtyProbeCmd(mainCheckout, baseline string) tea.Cmd {
+func mainDirtyProbeCmd(mainCheckout, baseline string, baselineAt time.Time) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), teardownTmuxTimeout)
 		defer cancel()
-		current, ok := mainStatusSnapshot(ctx, mainCheckout)
+		current, ok := sharedMainStatus(ctx, mainCheckout, baselineAt, time.Now())
 		if !ok {
 			return mainDirtyMsg{}
 		}

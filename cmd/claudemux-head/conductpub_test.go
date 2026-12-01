@@ -257,6 +257,21 @@ func TestHeadConductPendingWindow(t *testing.T) {
 	}
 }
 
+// The pending window must outlast a follower's worst-case round trip through
+// the shared snapshot. The budget is a conservative sum of the lobby's ~1s
+// poll, the leader's ~1s publish cadence, the follower's ~1s read tick, and a
+// snapshot accepted up to snapshotMaxAge old. The leader-cadence and
+// snapshot-age terms overlap (a follower reads the newest file), and that
+// overlap is the slack covering the lobby poll's own time against a slow tmux.
+// The invariant: the chip does not show the pre-press mode before the answer
+// arrives.
+func TestConductPendingWindowCoversSnapshotHop(t *testing.T) {
+	const lobbyPoll, leaderPublish, followerTick = time.Second, time.Second, time.Second
+	if min := snapshotMaxAge + lobbyPoll + leaderPublish + followerTick; conductPendingWindow < min {
+		t.Errorf("conductPendingWindow = %v, want >= %v (snapshotMaxAge + lobby poll + leader publish + follower tick)", conductPendingWindow, min)
+	}
+}
+
 // A poll that confirms the requested mode retires the pending flip; one that
 // still shows the old mode leaves it standing until the window closes.
 func TestHeadConductPendingClearedByPoll(t *testing.T) {

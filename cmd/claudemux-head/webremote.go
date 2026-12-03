@@ -203,6 +203,13 @@ type webRemote struct {
 	// in the prompt. Keys are not covered: a multi-question dialog keeps one
 	// episode across its questions, and a key may do nothing at all.
 	answered map[string]string
+	// projectDirs are launch.project_dirs, the roots the New picker lists
+	// (webnewsession.go).
+	projectDirs []string
+	// launch starts a session (launchSession; swapped out by tests).
+	launch func(ctx context.Context, query string) (string, error)
+	// launchMu lets one launch run at a time.
+	launchMu sync.Mutex
 }
 
 // remoteTokenError is why the remote's API is off. Error is the detail for
@@ -282,6 +289,9 @@ func newWebRemote(fleet *webFleet, cfg Config, token string, gen remoteSuggester
 		vimAssumed: assumed,
 		sleep:      time.Sleep,
 		answered:   map[string]string{},
+
+		projectDirs: cfg.Launch.ProjectDirs,
+		launch:      launchSession,
 	}
 }
 
@@ -365,6 +375,8 @@ func (r *webRemote) register(mux *http.ServeMux, tokenErr error) {
 	api("POST /api/remote/send", r.handleSend)
 	api("POST /api/remote/key", r.handleKey)
 	api("POST /api/remote/defer", r.handleDefer)
+	api("GET /api/remote/projects", r.handleProjects)
+	api("POST /api/remote/new", r.handleNew)
 }
 
 func (r *webRemote) authorized(req *http.Request) bool {

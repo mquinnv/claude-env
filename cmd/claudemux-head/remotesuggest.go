@@ -36,6 +36,7 @@ Rules:
 - Never grant standing permission. Do not suggest anything containing "always", "don't ask again", "do whatever you think", "whatever you want", "anything you need", or any other blanket approval of future actions.
 - Never ask a question back to the session. No suggestion may end in a question mark or be phrased as a question.
 - Do not suggest approving something the message does not clearly propose. If nothing reasonable fits, give fewer suggestions.
+- When the message mentions a draft PR, or when you would suggest reviewing code or a PR, suggest exactly /pr-loop instead (it reviews, fixes the findings and marks the draft ready).
 - No numbering, bullets, quotes or commentary.`
 
 // SuggestReplies asks the model for up to three replies to the session's
@@ -88,7 +89,7 @@ func (s *Summarizer) SuggestReplies(ctx context.Context, lastMessage string) ([]
 		if placeholderLine(out.Text) {
 			return nil, errPlaceholderSummary
 		}
-		return cleanSuggestions(out.Text), nil
+		return applyPRLoop(cleanSuggestions(out.Text), lastMessage, suggestMaxCount), nil
 	}
 	return nil, errors.New("no suggest_replies tool call in response")
 }
@@ -127,6 +128,11 @@ func unsafeSuggestion(line string) bool {
 	}
 	if strings.HasSuffix(line, "?") || strings.HasSuffix(line, "？") {
 		return true
+	}
+	// /pr-loop is the one slash command allowed (see prloopsuggest.go), and
+	// only bare: arguments would be the model's to invent.
+	if line == prLoopReply {
+		return false
 	}
 	if line[0] == '!' || line[0] == '/' {
 		return true

@@ -184,6 +184,14 @@ main {
 }
 .sheet-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; position: sticky; top: 0; background: var(--bg); padding: 6px 0; z-index: 1; }
 .sheet-title { font-weight: 700; font-size: 20px; flex: 1; }
+.pick-filter {
+  width: 100%; font: 16px -apple-system, system-ui, sans-serif; /* 16px: iOS won't zoom */
+  padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--text); margin: 4px 0 4px; outline: none;
+}
+.pick-filter:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)); }
+.row.pick-busy { opacity: .55; pointer-events: none; }
+.row-go { color: var(--dim); font-size: 13px; flex: none; }
 
 /* ---------- composer ---------- */
 .composer {
@@ -260,6 +268,7 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   <span class="count" id="count">…</span>
   <span class="spacer"></span>
   <button class="hbtn on" id="conductBtn" aria-pressed="true" title="Walk the waiting queue">▶ Conduct</button>
+  <button class="hbtn" id="newBtn" aria-label="New session" title="New session">＋</button>
   <button class="hbtn" id="listBtn" aria-label="All sessions">☰</button>
 </header>
 
@@ -287,6 +296,15 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
     <button class="hbtn" id="sheetClose">Done</button>
   </div>
   <div id="sheetList"></div>
+</div>
+
+<div class="sheet hidden" id="newSheet">
+  <div class="sheet-head">
+    <span class="sheet-title">New session</span>
+    <button class="hbtn" id="newClose">Cancel</button>
+  </div>
+  <input class="pick-filter" id="newFilter" type="search" placeholder="Filter projects, or type a name or path" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go">
+  <div id="newList"></div>
 </div>
 
 <div id="toastHost"></div>
@@ -321,6 +339,9 @@ const NO_STORE_MSG = 'This browser won’t let the page remember the token, so y
 // browser's global history may still hold the original URL. Fragments never
 // reach the server.
 let hashToken = '', hashTokenError = '', storeFailed = false;
+// #new (from the status page's New session link) opens the picker once.
+const wantNewSheet = /(^#|&)new(&|$)/.test(location.hash);
+if (wantNewSheet && !/token=/.test(location.hash)) history.replaceState(null, '', location.pathname);
 (function adoptHashToken() {
   const m = location.hash.match(/token=([^&]+)/);
   if (!m) return;
@@ -355,10 +376,10 @@ class ApiError extends Error {
   constructor(status, code, message) { super(message); this.status = status; this.code = code; }
 }
 const API_TIMEOUT_MS = 10000;
-async function api(path, body) {
+async function api(path, body, timeoutMs) {
   const isPost = body !== undefined;
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), API_TIMEOUT_MS);
+  const timer = setTimeout(() => ctl.abort(), timeoutMs || API_TIMEOUT_MS);
   const opts = { headers: { 'Authorization': 'Bearer ' + token }, signal: ctl.signal };
   if (isPost) {
     opts.method = 'POST';
@@ -408,6 +429,12 @@ const isHeld = s => (S.skipped.get(s.name) === s.episode) || (S.answered.get(s.n
 // screen out from under your thumbs. A deferred session is skipped, like
 // a held one, unless a draft holds it.
 function pickCurrent() {
+  // A session just started from the New sheet is opened as soon as the
+  // fleet lists it (the lobby's poll may take a moment to see it).
+  if (S.awaitNew) {
+    if (byName(S.awaitNew.name)) { S.pinned = S.awaitNew.name; S.awaitNew = null; }
+    else if (Date.now() > S.awaitNew.until) S.awaitNew = null;
+  }
   if (S.pinned) {
     if (byName(S.pinned)) return S.pinned;
     S.pinned = null;
@@ -991,6 +1018,95 @@ function closeSheet() { $('sheet').classList.add('hidden'); }
 $('listBtn').onclick = () => { renderSheet(); $('sheet').classList.remove('hidden'); };
 $('sheetClose').onclick = closeSheet;
 
+// ---------- new-session sheet ----------
+// Projects come from launch.project_dirs (GET /api/remote/projects). A tap
+// starts `claudemux -n -d` in that directory; the filter text, when it
+// matches nothing listed, can be started as-is and resolves like a
+// command-line query (project name, path, zoxide).
+const NEW_TIMEOUT_MS = 40000;
+let newProjects = null, newRoots = [], newBusy = false;
+function closeNewSheet() { $('newSheet').classList.add('hidden'); }
+async function openNewSheet() {
+  $('newFilter').value = '';
+  $('newSheet').classList.remove('hidden');
+  renderNewSheet();
+  try {
+    const v = await api('/api/remote/projects');
+    newProjects = v.projects || []; newRoots = v.roots || [];
+  } catch (e) {
+    newProjects = newProjects || [];
+    if (!handleWriteFailure(e)) toast('Couldn’t list projects: ' + e.message, { err: true });
+  }
+  renderNewSheet();
+}
+function pickRow(title, sub, go, onPick) {
+  const r = el('button', 'row');
+  const mid = el('div', 'row-main');
+  mid.append(el('div', 'row-name', title));
+  if (sub) mid.append(el('div', 'row-sub', sub));
+  r.append(mid, el('span', 'row-go', go));
+  r.onclick = () => onPick(r);
+  return r;
+}
+function renderNewSheet() {
+  const list = $('newList'); list.textContent = '';
+  const q = $('newFilter').value.trim();
+  if (newProjects === null) { list.append(el('div', 'note', 'Loading projects…')); return; }
+  const ql = q.toLowerCase();
+  const hits = newProjects.filter(p => !ql || p.name.toLowerCase().includes(ql) || p.group.toLowerCase().includes(ql));
+  // Exact name matches first, then prefix, then the rest — the launcher's
+  // own tiers — so the top row is what typing the name would start.
+  const tier = p => { const n = p.name.toLowerCase(); return !ql ? 0 : n === ql ? 0 : n.startsWith(ql) ? 1 : 2; };
+  if (ql) hits.sort((a, b) => tier(a) - tier(b));
+  if (q && !hits.some(p => p.name.toLowerCase() === ql)) {
+    list.append(pickRow('Start “' + q + '”', 'resolved like `claudemux ' + q + '`', 'Start', r => startNew({ query: q }, q, r)));
+  }
+  if (!newProjects.length) {
+    list.append(el('div', 'note', newRoots.length
+      ? 'No projects found under ' + newRoots.join(', ') + '.'
+      : 'No project roots configured. Set launch.project_dirs in the claudemux config to get a picker; until then, type a name or path above.'));
+    return;
+  }
+  let group = null;
+  hits.forEach(p => {
+    if (!ql && p.group !== group) { group = p.group; list.append(el('div', 'group-label', group)); }
+    list.append(pickRow(p.name, ql ? p.group : '', 'Start', r => startNew({ dir: p.path }, p.name, r)));
+  });
+  if (!hits.length && !q) list.append(el('div', 'note', 'No projects.'));
+}
+async function startNew(body, label, row) {
+  if (newBusy) return;
+  newBusy = true; row.classList.add('pick-busy');
+  const go = row.querySelector('.row-go'); if (go) go.textContent = 'Starting…';
+  try {
+    const res = await api('/api/remote/new', body, NEW_TIMEOUT_MS);
+    closeNewSheet();
+    toast('Started ' + res.name, { duration: 2000 });
+    S.awaitNew = { name: res.name, until: Date.now() + 30000 };
+    pollQueue();
+  } catch (e) {
+    if (e.code === 'unconfirmed') {
+      closeNewSheet();
+      toast('Couldn’t confirm ' + label + ' started; check the session list before trying again', { err: true, duration: 8000 });
+      pollQueue();
+    } else if (!handleWriteFailure(e)) {
+      toast(e.message, { err: true, duration: 6000 });
+    }
+  } finally {
+    newBusy = false; row.classList.remove('pick-busy');
+    if (go) go.textContent = 'Start';
+  }
+}
+$('newBtn').onclick = openNewSheet;
+$('newClose').onclick = closeNewSheet;
+$('newFilter').addEventListener('input', renderNewSheet);
+$('newFilter').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.isComposing) return;
+  e.preventDefault();
+  const first = $('newList').querySelector('button.row');
+  if (first) first.click();
+});
+
 // ---------- toast & confirm ----------
 // The Undo toast (slot 'undo') lives in its own host, so an ordinary
 // toast never clears it; while one is pending, others sit above it.
@@ -1124,6 +1240,7 @@ if (window.visualViewport) {
 
 render();
 if (token) pollQueue(); else probeSetup();
+if (token && wantNewSheet) openNewSheet();
 if (storeFailed) toast(NO_STORE_MSG, { err: true, duration: 6000 });
 })();
 </script>

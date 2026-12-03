@@ -489,6 +489,10 @@ For each waiting session it shows:
   successful call per screen: a multi-question dialog drafts again after each
   number key or Enter you press, and a failed call retries after a back-off,
   and the next session in the queue is drafted while you read this one.
+  When the screen shows a draft PR, `/pr-loop` leads the replies, and any
+  suggested code or PR review is offered as `/pr-loop` instead (a review of
+  a plan or doc is left as written). The glasses' suggestions follow the
+  same rule.
 - **Quick replies**, the canned answers in `web.replies` (default
   `yes, go ahead`, `continue`, `commit and push`), shown when the session is
   waiting at its prompt (not on an open question or a busy session). Long-press one to edit it
@@ -513,6 +517,15 @@ For each waiting session it shows:
   when nothing else is waiting. Defer sets the lobby's `d` mark (free text only: it never links to
   another session, and clearing it doesn't message the session), so a session you
   defer leaves both queues.
+
+Tap **＋** to start a new session. The picker lists the projects under
+`launch.project_dirs`: each root's directories, and one level further down
+for a directory that isn't a git checkout itself (an org folder). Filter by
+typing; text that matches no listed project can be started as-is and
+resolves the way `claudemux <query>` does on the command line. The session is
+built with `claudemux -n -d`, exactly as the lobby's new-session prompt
+builds it, and the remote opens it once the lobby sees it. The status page
+links to the picker (**＋ New session**) when `web.control` is on.
 
 Every reply carries the waiting spell it was meant for. If the session has
 moved on by the time the request arrives (someone answered it at the desk,

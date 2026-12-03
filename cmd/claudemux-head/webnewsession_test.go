@@ -137,7 +137,10 @@ func TestTildePath(t *testing.T) {
 
 // fakeLauncher puts a `claudemux` shell script first on PATH. It records its
 // arguments, one per line, to the returned file and behaves per
-// $FAKE_CLAUDEMUX_MODE.
+// $FAKE_CLAUDEMUX_MODE. The sleeping modes touch $FAKE_CLAUDEMUX_MARKER once
+// they have printed, so a test can wait for that before cancelling.
+// sleepchild leaves a child holding stdout and stderr, as the real bash
+// launcher can, so killing the script alone doesn't close the pipes.
 func fakeLauncher(t *testing.T) (argsFile string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -151,8 +154,8 @@ case "$FAKE_CLAUDEMUX_MODE" in
 fail) printf 'a\nwhy it failed\n' >&2; exit 1 ;;
 failquiet) exit 1 ;;
 empty) exit 0 ;;
-sleep) exec sleep 5 ;;
-sleepnoisy) printf 'starting\n' >&2; exec sleep 5 ;;
+sleepnoisy) printf 'starting\n' >&2; : > "$FAKE_CLAUDEMUX_MARKER"; exec sleep 5 ;;
+sleepchild) printf 'starting\n' >&2; sleep 5 & : > "$FAKE_CLAUDEMUX_MARKER"; wait ;;
 *) printf 'noise\nsess-name\n' ;;
 esac
 `
@@ -161,7 +164,20 @@ esac
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_CLAUDEMUX_ARGS", argsFile)
+	t.Setenv("FAKE_CLAUDEMUX_MARKER", filepath.Join(dir, "marker"))
 	return argsFile
+}
+
+// waitForMarker blocks until the fake launcher has touched its marker file.
+// It may run off the test goroutine, so it reports failure as an error.
+func waitForMarker() error {
+	marker := os.Getenv("FAKE_CLAUDEMUX_MARKER")
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(marker); err == nil {
+			return nil
+		}
+	}
+	return errors.New("the fake launcher never touched its marker")
 }
 
 func TestLaunchSessionArgv(t *testing.T) {
@@ -199,15 +215,26 @@ func TestLaunchSessionErrors(t *testing.T) {
 		t.Errorf("empty stdout: err = %v", err)
 	}
 
-	t.Setenv("FAKE_CLAUDEMUX_MODE", "sleep")
+}
+
+// A launcher whose child outlives it keeps the output pipes open after the
+// kill; launchSession must still return soon after its deadline, not when
+// the child exits 5s later.
+func TestLaunchSessionDeadlineWithLingeringChild(t *testing.T) {
+	fakeLauncher(t)
+	t.Setenv("FAKE_CLAUDEMUX_MODE", "sleepchild")
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := launchSession(ctx, "x"); err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Errorf("deadline: err = %v, want one saying it timed out", err)
+	_, err := launchSession(ctx, "x")
+	if d := time.Since(start); d > 4*time.Second {
+		t.Errorf("took %v; the lingering child's pipes held launchSession past its deadline", d)
 	}
-	if d := time.Since(start); d > 3*time.Second {
-		t.Errorf("deadline: took %v", d)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("err = %v, want one saying it timed out", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v does not wrap context.DeadlineExceeded", err)
 	}
 }
 
@@ -215,7 +242,9 @@ func TestLaunchSessionDeadlineAndCancelWording(t *testing.T) {
 	fakeLauncher(t)
 	t.Setenv("FAKE_CLAUDEMUX_MODE", "sleepnoisy")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	// A deadline can't wait for the marker, so this one leaves sh ample
+	// time to print the stderr line the message must end with.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_, err := launchSession(ctx, "x")
 	if err == nil {
@@ -233,11 +262,20 @@ func TestLaunchSessionDeadlineAndCancelWording(t *testing.T) {
 		t.Errorf("deadline: err = %v does not wrap context.DeadlineExceeded", err)
 	}
 
+	if err := os.Remove(os.Getenv("FAKE_CLAUDEMUX_MARKER")); err != nil {
+		t.Fatal(err)
+	}
 	cctx, ccancel := context.WithCancel(context.Background())
 	defer ccancel()
-	timer := time.AfterFunc(200*time.Millisecond, ccancel)
-	defer timer.Stop()
+	markerErr := make(chan error, 1)
+	go func() {
+		markerErr <- waitForMarker()
+		ccancel()
+	}()
 	_, err = launchSession(cctx, "x")
+	if merr := <-markerErr; merr != nil {
+		t.Fatal(merr)
+	}
 	if err == nil {
 		t.Fatal("cancel: no error")
 	}
@@ -351,6 +389,9 @@ func TestRemoteNewSession(t *testing.T) {
 		{map[string]string{"query": "HOOK"}, http.StatusBadRequest, "query"},
 		{map[string]string{"query": "switch"}, http.StatusBadRequest, "query"},
 		{map[string]string{"query": "setup"}, http.StatusBadRequest, "query"},
+		// Surrounding whitespace is trimmed before either check.
+		{map[string]string{"query": " version "}, http.StatusBadRequest, "query"},
+		{map[string]string{"query": "  proj  "}, http.StatusOK, ""},
 		{map[string]string{"query": "boom"}, http.StatusBadGateway, "launch"},
 		// The failed launch released the lock.
 		{map[string]string{"query": "after"}, http.StatusOK, ""},
@@ -360,7 +401,7 @@ func TestRemoteNewSession(t *testing.T) {
 			t.Errorf("%.40q: got %d %s, want %d %s", tc.body, rec.Code, rec.Body, tc.status, tc.code)
 		}
 	}
-	want := []string{alpha, "claudemux", maxQuery, "boom", "after"}
+	want := []string{alpha, "claudemux", maxQuery, "proj", "boom", "after"}
 	if !reflect.DeepEqual(*launched, want) {
 		t.Errorf("launched %v, want %v", *launched, want)
 	}
@@ -372,7 +413,8 @@ func TestRemoteNewSession(t *testing.T) {
 		t.Fatalf("boom: %v in %s", err, rec.Body)
 	}
 	if rec.Code != http.StatusBadGateway || e.Code != "launch" ||
-		!strings.Contains(e.Message, "couldn't start the session") || !strings.Contains(e.Message, "no project matches boom") {
+		!strings.Contains(e.Message, "couldn't start the session") || !strings.Contains(e.Message, "no project matches boom") ||
+		!strings.Contains(e.Message, "check the list") {
 		t.Errorf("boom: got %d %+v", rec.Code, e)
 	}
 }
@@ -529,6 +571,58 @@ func TestRemoteProjectsRootErrors(t *testing.T) {
 	rec = remoteDo(t, h, http.MethodGet, "/api/remote/projects", testRemoteToken, nil)
 	if strings.Contains(rec.Body.String(), "root_errors") {
 		t.Errorf("no failing roots: body %s mentions root_errors", rec.Body)
+	}
+}
+
+// A root that is a regular file can't be listed but is neither missing nor
+// forbidden; it is reported as unreadable.
+func TestRemoteProjectsRootNotADirectory(t *testing.T) {
+	r, h, _ := newSessionRemote(t)
+	file := filepath.Join(r.projectDirs[0], "file")
+	r.projectDirs = append(r.projectDirs, file)
+	rec := remoteDo(t, h, http.MethodGet, "/api/remote/projects", testRemoteToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	var v remoteProjectsView
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{tildePath(file) + ": unreadable"}; !reflect.DeepEqual(v.RootErrors, want) {
+		t.Errorf("root_errors = %q, want %q", v.RootErrors, want)
+	}
+}
+
+// newWebRemote takes its project roots from the config, as a copy, and
+// launches with launchSession; the other tests overwrite both.
+func TestNewWebRemoteLaunchWiring(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "alpha", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultConfig()
+	cfg.Launch.ProjectDirs = []string{root}
+	fleet := testFleet()
+	r := newWebRemote(fleet, cfg, testRemoteToken, nil)
+	h := webHandlerWith(fleet, webAllow{}, nil, func(mux *http.ServeMux) { r.register(mux, nil) })
+	cfg.Launch.ProjectDirs[0] = t.TempDir()
+
+	if r.launch == nil {
+		t.Fatal("launch is nil")
+	}
+	if reflect.ValueOf(r.launch).Pointer() != reflect.ValueOf(launchSession).Pointer() {
+		t.Error("launch is not launchSession")
+	}
+	rec := remoteDo(t, h, http.MethodGet, "/api/remote/projects", testRemoteToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	var v remoteProjectsView
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Projects) != 1 || v.Projects[0].Name != "alpha" {
+		t.Errorf("projects = %+v, want just alpha (is the config's slice aliased?)", v.Projects)
 	}
 }
 

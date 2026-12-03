@@ -33,6 +33,18 @@ func TestScreenShowsDraftPR(t *testing.T) {
 		{"Opened PR #7\n$ gh pr ready 7 --undo", true},
 		// A later draft after an earlier PR was marked ready still shows.
 		{"Marked PR #7 ready for review\n...\nOpened draft PR #8", true},
+		// A negation right before the draft mention suppresses it.
+		{"There are no draft PRs open", false},
+		// A question later on the line, in another clause, does not hide
+		// the draft.
+		{"Opened draft PR #42 (https://github.com/o/r/pull/42), want me to run /pr-loop?", true},
+		{"The PR is still a draft", true},
+		{"Converted PR #9 to draft", true},
+		// An offer on an earlier line does not suppress a later draft.
+		{"Want me to open a draft PR?\nyes\nOpened draft PR #8", true},
+		// Offer words after the mention do not suppress it.
+		{"Opened draft PR #8; let me know if you want changes", true},
+		{"Opened draft PR #7\nPR #7 is now ready for review", false},
 	} {
 		if got := screenShowsDraftPR(tc.screen); got != tc.want {
 			t.Errorf("%q: got %v, want %v", tc.screen, got, tc.want)
@@ -71,6 +83,8 @@ func TestSuggestsCodeReview(t *testing.T) {
 		{"/review", true},
 		{"/pr-review-toolkit:review-pr", true},
 		{"then re-review", true},
+		// "error handling" is code, not an error message.
+		{"review the error handling", true},
 	} {
 		if got := suggestsCodeReview(tc.text); got != tc.want {
 			t.Errorf("%q: got %v, want %v", tc.text, got, tc.want)
@@ -151,6 +165,11 @@ func TestWebApplyPRLoop(t *testing.T) {
 	if got := webApplyPRLoop([]remoteSuggestion{own}, false, "Opened draft PR #7", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{chip}) {
 		t.Errorf("own on draft: got %v", got)
 	}
+	// Two review replies collapse to a single chip.
+	rev2 := remoteSuggestion{Label: "cr", Text: "run a code review"}
+	if got := webApplyPRLoop([]remoteSuggestion{rev, a, rev2}, false, "all done", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{chip, a}) {
+		t.Errorf("two reviews: got %v", got)
+	}
 	// A key-only item outside a dialog passes through untouched.
 	keyOnly := []remoteSuggestion{{Label: "yes", Key: "1"}}
 	if got := webApplyPRLoop(keyOnly, false, "all done", "", nil); !reflect.DeepEqual(got, keyOnly) {
@@ -162,6 +181,14 @@ func TestApplyPRLoopGlasses(t *testing.T) {
 	got := applyPRLoop([]string{"fix it", "review the PR", "merge"}, "Opened draft PR #3", 3)
 	if want := []string{prLoopReply, "fix it", "merge"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
+	}
+	// The draft lead counts toward the cap.
+	if got := applyPRLoop([]string{"a", "b", "c"}, "Opened draft PR #3", 3); !reflect.DeepEqual(got, []string{prLoopReply, "a", "b"}) {
+		t.Errorf("cap: got %v", got)
+	}
+	// Two review replies with no draft collapse to a single /pr-loop.
+	if got := applyPRLoop([]string{"review the PR", "merge", "run a code review"}, "all done", 3); !reflect.DeepEqual(got, []string{prLoopReply, "merge"}) {
+		t.Errorf("two reviews: got %v", got)
 	}
 	// cleanSuggestions lets a bare /pr-loop through but no other slash command.
 	if got := cleanSuggestions("/pr-loop\n/code-review\n/pr-loop 3"); !reflect.DeepEqual(got, []string{prLoopReply}) {

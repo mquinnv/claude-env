@@ -53,8 +53,9 @@ const newSessionQueryRunes = 256
 // a grouping directory may be where someone wants a session. Hidden
 // directories are skipped, as findProject skips them. A path reachable from
 // two roots (~/Projects and ~/Projects/beejax) is listed once, by the first
-// root in config order that reaches it (a nested root's projects then sit in
-// the outer root's org group, which carries the same label).
+// root in config order that reaches it (when a nested root is a direct child
+// of the outer root, its projects then sit in the outer root's org group,
+// which carries the same label; a deeper nested root keeps its own group).
 func listRemoteProjects(roots []string) []remoteProject {
 	seen := map[string]bool{}
 	var out []remoteProject
@@ -136,10 +137,11 @@ func tildePath(p string) string {
 }
 
 func (r *webRemote) handleProjects(w http.ResponseWriter, req *http.Request) {
-	// listRemoteProjects skips an unreadable root silently (a configured
-	// root that doesn't exist yet is normal); anything else is logged and
-	// reported to the page, or one broken root leaves only "No projects
-	// found" on the phone and no hint on a long-running server.
+	// listRemoteProjects lists nothing for a root it can't read. A root that
+	// doesn't exist is normal and stays silent; any other read error is
+	// logged and returned in root_errors, so one broken root doesn't leave
+	// only "No projects found" on the phone. (Unreadable org folders under a
+	// root are not reported.)
 	var rootErrors []string
 	for _, d := range r.projectDirs {
 		_, err := os.ReadDir(d)
@@ -207,7 +209,7 @@ func (b newSessionRequest) target(r *webRemote) (target string, status int, code
 		return "", http.StatusBadRequest, "body", "send dir or query, not both"
 	case dir != "":
 		if !r.listedProject(dir) {
-			return "", http.StatusBadRequest, "unknown_dir", "that directory isn't under launch.project_dirs"
+			return "", http.StatusBadRequest, "unknown_dir", "that project is no longer listed; refresh and pick again"
 		}
 		return dir, 0, "", ""
 	case query != "":
@@ -278,8 +280,10 @@ func (r *webRemote) handleNew(w http.ResponseWriter, req *http.Request) {
 			remoteError(w, http.StatusGatewayTimeout, "launch_timeout", "the launch timed out; a session may still have started, check the list")
 			return
 		}
+		// The launcher creates the tmux session early and can still fail
+		// after it, so a session may exist despite the error.
 		teardownLogf("remote: new session for %q failed: %v", target, err)
-		remoteError(w, http.StatusBadGateway, "launch", "couldn't start the session: "+truncateRunes(err.Error(), 200))
+		remoteError(w, http.StatusBadGateway, "launch", "couldn't start the session: "+truncateRunes(err.Error(), 200)+"; check the list before retrying")
 		return
 	}
 	teardownLogf("remote: started session %s for %q", name, target)

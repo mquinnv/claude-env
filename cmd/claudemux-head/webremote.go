@@ -205,14 +205,13 @@ type webRemote struct {
 	// episode across its questions, and a key may do nothing at all.
 	answered map[string]string
 	// projectDirs are launch.project_dirs, the roots the New picker lists
-	// (webnewsession.go).
+	// (webnewsession.go). They are a startup snapshot: a lobby restart picks
+	// up changes to launch.project_dirs.
 	projectDirs []string
 	// launch starts a session (launchSession; swapped out by tests).
 	// newWebRemote always sets it, so it is never nil.
 	launch func(ctx context.Context, query string) (string, error)
-	// launchMu serializes the remote's own launches: a concurrent request
-	// gets 409 busy rather than waiting. It does not coordinate with the
-	// lobby's launches.
+	// launchMu serializes the remote's own launches (see handleNew).
 	launchMu sync.Mutex
 }
 

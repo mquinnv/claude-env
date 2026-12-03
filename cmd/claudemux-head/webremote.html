@@ -341,7 +341,8 @@ const NO_STORE_MSG = 'This browser won’t let the page remember the token, so y
 let hashToken = '', hashTokenError = '', storeFailed = false;
 // #new (from the status page's New session link) opens the picker once:
 // right away when a token is already known, otherwise as soon as one is
-// accepted in setup (openPendingNewSheet).
+// entered in setup (openPendingNewSheet); a wrong token then fails the
+// projects request like any other call.
 let wantNewSheet = /(^#|&)new(&|$)/.test(location.hash);
 if (wantNewSheet && !/token=/.test(location.hash)) history.replaceState(null, '', location.pathname);
 (function adoptHashToken() {
@@ -435,7 +436,7 @@ function pickCurrent() {
   // fleet lists it (the lobby's poll may take a moment to see it). The
   // switch waits while a reply is half-typed in the composer; Back to queue
   // or opening another session (openSession) cancels it, and it gives up
-  // after 30s either way.
+  // 30s after the launch returns (S.awaitNew.until).
   if (S.awaitNew) {
     const drafting = $('input').value.trim() !== '';
     const listed = byName(S.awaitNew.name);
@@ -1038,22 +1039,39 @@ $('sheetClose').onclick = closeSheet;
 // starts `claudemux -n -d` in that directory. Filter text that isn't exactly
 // a listed project's name gets its own Start row (after any matches) and is
 // resolved like a command-line query (project name, path, zoxide).
+// Must exceed the server's launch budget (swLaunchTimeout, 30s) plus its 5s
+// write-deadline margin, so the page gets launch_timeout instead of aborting first.
 const NEW_TIMEOUT_MS = 40000;
 // newLoadError holds the last failed GET's message, so the sheet says the
 // list couldn't load rather than that no roots are configured.
 // newRootErrors lists roots the lobby couldn't read ("~/Projects: permission
 // denied"), shown at the top so an empty list isn't mistaken for no projects.
-let newProjects = null, newRoots = [], newRootErrors = [], newBusy = false, newLoadError = '';
+// newLoadSeq drops a projects response that a later request superseded
+// (openNewSheet and the unknown_dir reload can overlap).
+let newProjects = null, newRoots = [], newRootErrors = [], newBusy = false, newLoadError = '', newLoadSeq = 0;
 function closeNewSheet() { $('newSheet').classList.add('hidden'); }
+// The sheet covers the whole page, so a failure that renders setup or an
+// error page underneath must close it to be seen. A refused or missing
+// token also re-arms the picker to reopen once a token is entered.
+function closeNewSheetFor(e) {
+  closeNewSheet();
+  if (e.code === 'token' || e.code === 'setup') wantNewSheet = true;
+}
 async function loadProjects() {
+  const seq = ++newLoadSeq;
   newLoadError = '';
   renderNewSheet();
   try {
     const v = await api('/api/remote/projects');
+    if (seq !== newLoadSeq) return;
     newProjects = v.projects || []; newRoots = v.roots || []; newRootErrors = v.root_errors || [];
   } catch (e) {
+    if (seq !== newLoadSeq) return;
     newProjects = newProjects || [];
     newLoadError = e.message || 'request failed';
+    // Offline keeps the sheet open with its note (a typed name can still
+    // be tried once the lobby is back); other global failures close it.
+    if (e.code !== 'gone' && e.code !== 'offline' && isGlobalFailure(e)) closeNewSheetFor(e);
     if (!handleWriteFailure(e)) toast('Couldn’t list projects: ' + newLoadError, { err: true });
   }
   renderNewSheet();
@@ -1135,11 +1153,19 @@ async function startNew(body, label, row) {
       closeNewSheet();
       toast(e.message, { err: true, duration: 8000 });
       pollQueue();
-    } else if (!handleWriteFailure(e)) {
-      toast(e.message, { err: true, duration: 6000 });
-      // The directory vanished or left the roots since the list loaded:
-      // refresh it (keeping the filter) so the stale row goes away.
-      if (e.code === 'unknown_dir') loadProjects();
+    } else {
+      // handleWriteFailure reads "gone" as a toast, but every other global
+      // failure renders setup or an error page under the sheet.
+      if (e.code !== 'gone' && isGlobalFailure(e)) closeNewSheetFor(e);
+      if (!handleWriteFailure(e)) {
+        toast(e.message, { err: true, duration: 6000 });
+        // The directory vanished or left the roots since the list loaded:
+        // refresh it (keeping the filter) so the stale row goes away.
+        if (e.code === 'unknown_dir') loadProjects();
+        // A failed launch may still have left a session behind (the server
+        // says to check the list): refresh it, keeping the sheet open.
+        if (e.code === 'launch') pollQueue();
+      }
     }
   } finally {
     newBusy = false; row.classList.remove('pick-busy');
@@ -1152,6 +1178,8 @@ $('newFilter').addEventListener('input', renderNewSheet);
 $('newFilter').addEventListener('keydown', e => {
   if (e.key !== 'Enter' || e.isComposing) return;
   e.preventDefault();
+  // An empty filter would launch whichever project happens to be listed first.
+  if ($('newFilter').value.trim() === '') return;
   const first = $('newList').querySelector('button.row');
   if (first) first.click();
 });

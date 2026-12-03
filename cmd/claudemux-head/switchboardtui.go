@@ -930,6 +930,10 @@ func swCreateCmd(query string) tea.Cmd {
 // and doesn't hold the -d exit up.
 const swLaunchTimeout = 30 * time.Second
 
+// swLaunchWaitDelay bounds how long Run waits for the launcher's stdout and
+// stderr to close once it has exited or been killed.
+const swLaunchWaitDelay = 2 * time.Second
+
 // launchSession runs `claudemux -n -d -- query` and returns the new
 // session's name. The lobby's new-session prompt and the phone remote's New
 // button (webnewsession.go) both launch through it.
@@ -937,7 +941,16 @@ func launchSession(ctx context.Context, query string) (string, error) {
 	cmd := exec.CommandContext(ctx, "claudemux", "-n", "-d", "--", query)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	// A child of the launcher that inherited the pipes must not keep Run
+	// blocked past the deadline: SIGKILL reaches only the launcher itself.
+	cmd.WaitDelay = swLaunchWaitDelay
+	err := cmd.Run()
+	// The launcher exited 0 but a child still holds its pipes: the session
+	// was started and its name is already on stdout, so that is a success.
+	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		err = nil
+	}
+	if err != nil {
 		detail := swLastLine(stderr.String())
 		// A killed launcher says only "signal: killed" (or whatever it last
 		// printed), neither of which tells the user it ran out of time — nor

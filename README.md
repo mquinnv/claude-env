@@ -493,8 +493,9 @@ For each waiting session it shows:
   dialog, not when a quick reply already is `/pr-loop`, and not right after
   a `/pr-loop` run). A suggestion that asks for a review of code or a PR
   ("review the PR", not a passing mention like "skip the review") is
-  offered as `/pr-loop` instead; a review of a plan or doc is left as
-  written. The glasses apply the same draft and review rules, but always
+  offered as `/pr-loop` instead, with the same dialog and quick-reply
+  exceptions; a review of a plan, spec, design, doc, logs, output, errors,
+  traces, results or a screenshot is left as written. The glasses apply the same draft and review rules, but always
   offer a bare `/pr-loop` and, having no last prompt to check, may offer it
   again right after a run. Their safety filter runs first, so a slash-form
   review (`/code-review`) or a `/pr-loop 3` from the model is dropped, not
@@ -527,8 +528,8 @@ For each waiting session it shows:
 Tap **＋** to start a new session. The picker lists the projects under
 `launch.project_dirs`: each root's directories, and one level further down
 for a directory that isn't a git checkout itself (an org folder). Filter by
-typing; Enter starts the top match. Text that isn't exactly a listed
-project's name can also be started as-is (its Start row comes after any
+typing; Enter starts the top match. Text that isn't a listed project's
+name (ignoring case) can also be started as-is (its Start row comes after any
 matches), and resolves the way `claudemux <query>` does on the command line (a
 claudemux command such as `setup` or `version` is refused). A root the picker
 can't read is named there. The session is built with `claudemux -n -d`,

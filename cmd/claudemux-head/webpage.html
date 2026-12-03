@@ -141,10 +141,11 @@
 (function () {
   'use strict';
   // The New session link leads to the phone remote's picker, which only
-  // exists when web.control is on: show it once /remote answers.
+  // exists when web.control is on: show it once /remote answers. A
+  // transient failure hides the link until reload, so log it.
   fetch('/remote', { method: 'HEAD' }).then(function (r) {
     if (r.ok) document.getElementById('newlink').hidden = false;
-  }).catch(function () {});
+  }).catch(function (e) { console.debug('remote probe failed:', e); });
   var POLL_MS = 3000;
   var STALE_POLL_MS = 15000;
 

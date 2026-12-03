@@ -489,10 +489,14 @@ For each waiting session it shows:
   successful call per screen: a multi-question dialog drafts again after each
   number key or Enter you press, and a failed call retries after a back-off,
   and the next session in the queue is drafted while you read this one.
-  When the screen shows a draft PR, `/pr-loop` leads the replies, and any
-  suggested code or PR review is offered as `/pr-loop` instead (a review of
-  a plan or doc is left as written). The glasses' suggestions follow the
-  same rule.
+  When the screen shows a draft PR, `/pr-loop` leads the replies (not in a
+  dialog, not when a quick reply already is `/pr-loop`, and not right after
+  a `/pr-loop` run). A suggestion that asks for a review of code or a PR
+  ("review the PR", not a passing mention like "skip the review") is
+  offered as `/pr-loop` instead; a review of a plan or doc is left as
+  written. The glasses apply the same draft and review rules, but always
+  offer a bare `/pr-loop` and, having no last prompt to check, may offer it
+  again right after a run.
 - **Quick replies**, the canned answers in `web.replies` (default
   `yes, go ahead`, `continue`, `commit and push`), shown when the session is
   waiting at its prompt (not on an open question or a busy session). Long-press one to edit it
@@ -521,10 +525,13 @@ For each waiting session it shows:
 Tap **＋** to start a new session. The picker lists the projects under
 `launch.project_dirs`: each root's directories, and one level further down
 for a directory that isn't a git checkout itself (an org folder). Filter by
-typing; text that matches no listed project can be started as-is and
-resolves the way `claudemux <query>` does on the command line. The session is
+typing. Text that isn't exactly a listed project's name can also be started
+as-is, and resolves the way `claudemux <query>` does on the command line (a
+claudemux command such as `setup` or `version` is refused). The session is
 built with `claudemux -n -d`, exactly as the lobby's new-session prompt
-builds it, and the remote opens it once the lobby sees it. The status page
+builds it, and the remote opens it as soon as the fleet lists it (unless
+you're typing or have opened another session; it stops waiting after 30
+seconds). The status page
 links to the picker (**＋ New session**) when `web.control` is on.
 
 Every reply carries the waiting spell it was meant for. If the session has

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -207,8 +208,11 @@ type webRemote struct {
 	// (webnewsession.go).
 	projectDirs []string
 	// launch starts a session (launchSession; swapped out by tests).
+	// newWebRemote always sets it, so it is never nil.
 	launch func(ctx context.Context, query string) (string, error)
-	// launchMu lets one launch run at a time.
+	// launchMu serializes the remote's own launches: a concurrent request
+	// gets 409 busy rather than waiting. It does not coordinate with the
+	// lobby's launches.
 	launchMu sync.Mutex
 }
 
@@ -290,7 +294,7 @@ func newWebRemote(fleet *webFleet, cfg Config, token string, gen remoteSuggester
 		sleep:      time.Sleep,
 		answered:   map[string]string{},
 
-		projectDirs: cfg.Launch.ProjectDirs,
+		projectDirs: slices.Clone(cfg.Launch.ProjectDirs),
 		launch:      launchSession,
 	}
 }

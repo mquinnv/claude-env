@@ -868,3 +868,58 @@ func TestRemoteSuggestionsNoRepliesBackoff(t *testing.T) {
 	c.ensure(s, nil, func() string { return "screen" })
 	waitFor(t, "the retry", func() bool { return gen.count() == 2 && c.get(s).Status == suggestStatusError })
 }
+
+// TestSuggestWebRepliesPRLoop pins where SuggestWebReplies applies the
+// /pr-loop rule: after cleaning, before the no-usable-replies check, with
+// sess.Prompt as the developer's last prompt.
+func TestSuggestWebRepliesPRLoop(t *testing.T) {
+	chip := remoteSuggestion{Label: prLoopLabel, Text: prLoopReply}
+	merge := remoteSuggestion{Label: "m", Text: "merge it"}
+	const draftScreen = "● Opened draft PR #7\n"
+	cases := []struct {
+		name    string
+		replies []remoteSuggestion
+		prompt  string
+		want    []remoteSuggestion
+	}{
+		{
+			name:    "review becomes the leading chip",
+			replies: []remoteSuggestion{{Label: "r", Text: "review the PR"}, merge},
+			want:    []remoteSuggestion{chip, merge},
+		},
+		{
+			// The chip is added after cleaning dropped everything, so the
+			// call still succeeds instead of reporting no usable replies.
+			name:    "chip survives an all-dropped answer",
+			replies: []remoteSuggestion{{Label: "q", Text: "should I merge?"}},
+			want:    []remoteSuggestion{chip},
+		},
+		{
+			// sess.Prompt reaches the rule: just after /pr-loop no chip leads.
+			name:    "no chip right after /pr-loop",
+			replies: []remoteSuggestion{merge},
+			prompt:  "/pr-loop",
+			want:    []remoteSuggestion{merge},
+		},
+		{
+			name:    "review still converted after /pr-loop",
+			replies: []remoteSuggestion{{Label: "r", Text: "review the PR"}, merge},
+			prompt:  "/pr-loop",
+			want:    []remoteSuggestion{chip, merge},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeMessagesAPI(t, 200, webSuggestResponse("tool_use", webSuggestToolName, suggestReplies(tc.replies...)))
+			sess := waitingSession("Idle")
+			sess.Prompt = tc.prompt
+			got, err := api.summarizer().SuggestWebReplies(context.Background(), sess, draftScreen, nil)
+			if err != nil {
+				t.Fatalf("SuggestWebReplies: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %+v\nwant %+v", got, tc.want)
+			}
+		})
+	}
+}

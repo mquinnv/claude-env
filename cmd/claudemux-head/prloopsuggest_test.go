@@ -16,6 +16,12 @@ func TestScreenShowsDraftPR(t *testing.T) {
 		{"$ gh pr create --draft --title x", true},
 		{`{"isDraft": true}`, true},
 		{"Opened draft PR #42\n...\nMarked PR #42 ready for review", false},
+		// A future-tense promise to mark it ready does not hide the draft.
+		{"Opened draft PR #7. I'll mark it ready for review once CI passes", true},
+		{"Created PR #5 as a draft", true},
+		// gh's own confirmation and the bare command both count as marked ready.
+		{"Opened draft PR #7\n✓ Pull request o/r#7 is marked as \"ready for review\"", false},
+		{"Opened draft PR #7\n$ gh pr ready 7", false},
 		{"The prompt holds a draft", false},
 		{"Opened PR #42", false},
 	} {
@@ -34,11 +40,20 @@ func TestSuggestsCodeReview(t *testing.T) {
 		{"run a code review", true},
 		{"/code-review", true},
 		{"re-review after the fix", true},
+		{"please review the changes", true},
+		{"request a review", true},
 		{"review the plan", false},
 		{"review the design doc", false},
 		{"/pr-loop", false},
 		{"merge it", false},
 		{"preview the page", false},
+		// Mentions of a review that are not a request to run one.
+		{"skip the review and merge", false},
+		{"don't review, just merge", false},
+		{"no need to review, ship it", false},
+		{"merge after review", false},
+		{"address the review comments", false},
+		{"reply to review feedback", false},
 	} {
 		if got := suggestsCodeReview(tc.text); got != tc.want {
 			t.Errorf("%q: got %v, want %v", tc.text, got, tc.want)
@@ -81,10 +96,26 @@ func TestWebApplyPRLoop(t *testing.T) {
 	if got := webApplyPRLoop([]remoteSuggestion{rev}, false, "draft PR", "", []string{"/pr-loop"}); !reflect.DeepEqual(got, []remoteSuggestion{rev}) {
 		t.Errorf("fixed: got %v", got)
 	}
-	// The model's own /pr-loop with a PR number is kept as written.
+	// A fixed reply that is /pr-loop with args still counts as having it.
+	if got := webApplyPRLoop([]remoteSuggestion{a, rev}, false, "Opened draft PR #7", "", []string{"/pr-loop 7"}); !reflect.DeepEqual(got, []remoteSuggestion{a, rev}) {
+		t.Errorf("fixed with args: got %v", got)
+	}
+	// The model's own /pr-loop is kept as written only when its argument is a
+	// single PR number shown on screen; otherwise it becomes the bare chip.
 	own := remoteSuggestion{Label: "loop", Text: "/pr-loop 7"}
-	if got := webApplyPRLoop([]remoteSuggestion{own, rev}, false, "ok", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{own}) {
-		t.Errorf("own: got %v", got)
+	if got := webApplyPRLoop([]remoteSuggestion{own, rev}, false, "ok", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{chip}) {
+		t.Errorf("own, number not on screen: got %v", got)
+	}
+	if got := webApplyPRLoop([]remoteSuggestion{own, rev}, false, "Opened PR #7", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{own}) {
+		t.Errorf("own, number on screen: got %v", got)
+	}
+	hashOwn := remoteSuggestion{Label: "loop", Text: "/pr-loop #7"}
+	if got := webApplyPRLoop([]remoteSuggestion{hashOwn}, false, "https://github.com/o/r/pull/7", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{hashOwn}) {
+		t.Errorf("own #N via /pull/N: got %v", got)
+	}
+	forced := remoteSuggestion{Label: "loop", Text: "/pr-loop 7 --force"}
+	if got := webApplyPRLoop([]remoteSuggestion{forced}, false, "Opened PR #7", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{chip}) {
+		t.Errorf("own with extra args: got %v", got)
 	}
 }
 

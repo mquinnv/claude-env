@@ -89,6 +89,10 @@ func (s *Summarizer) SuggestReplies(ctx context.Context, lastMessage string) ([]
 		if placeholderLine(out.Text) {
 			return nil, errPlaceholderSummary
 		}
+		// The glasses have no last prompt, so unlike the phone there is no
+		// "just ran /pr-loop" guard: /pr-loop may be re-offered right after a
+		// /pr-loop run that stopped early. Accepted asymmetry; see
+		// prloopsuggest.go.
 		return applyPRLoop(cleanSuggestions(out.Text), lastMessage, suggestMaxCount), nil
 	}
 	return nil, errors.New("no suggest_replies tool call in response")
@@ -130,7 +134,9 @@ func unsafeSuggestion(line string) bool {
 		return true
 	}
 	// /pr-loop is the one slash command allowed (see prloopsuggest.go), and
-	// only bare: arguments would be the model's to invent.
+	// only bare: arguments would be the model's to invent. The phone keeps
+	// "/pr-loop N" because webApplyPRLoop checks N against the screen; this
+	// filter sees the line alone, with no screen to check a PR number against.
 	if line == prLoopReply {
 		return false
 	}

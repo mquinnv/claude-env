@@ -430,10 +430,17 @@ const isHeld = s => (S.skipped.get(s.name) === s.episode) || (S.answered.get(s.n
 // a held one, unless a draft holds it.
 function pickCurrent() {
   // A session just started from the New sheet is opened as soon as the
-  // fleet lists it (the lobby's poll may take a moment to see it).
+  // fleet lists it (the lobby's poll may take a moment to see it) — but not
+  // while a draft is in the composer: keep waiting until it is sent or
+  // cleared. Opening another session cancels the wait (openSession).
   if (S.awaitNew) {
-    if (byName(S.awaitNew.name)) { S.pinned = S.awaitNew.name; S.awaitNew = null; }
-    else if (Date.now() > S.awaitNew.until) S.awaitNew = null;
+    const drafting = $('input').value.trim() !== '';
+    if (byName(S.awaitNew.name)) {
+      if (!drafting) { S.pinned = S.awaitNew.name; S.awaitNew = null; }
+    } else if (Date.now() > S.awaitNew.until) {
+      toast(S.awaitNew.name + ' started but isn’t listed yet; it will show up under ☰', { duration: 6000 });
+      S.awaitNew = null;
+    }
   }
   if (S.pinned) {
     if (byName(S.pinned)) return S.pinned;
@@ -795,6 +802,7 @@ function sessionRow(s) {
 }
 
 function openSession(name) {
+  S.awaitNew = null;
   S.pinned = name; S.current = name; S.detail = null; S.detailError = ''; S.screenTall = false;
   closeSheet(); render(); pollDetail();
   window.scrollTo(0, 0);
@@ -1020,24 +1028,31 @@ $('sheetClose').onclick = closeSheet;
 
 // ---------- new-session sheet ----------
 // Projects come from launch.project_dirs (GET /api/remote/projects). A tap
-// starts `claudemux -n -d` in that directory; the filter text, when it
-// matches nothing listed, can be started as-is and resolves like a
-// command-line query (project name, path, zoxide).
+// starts `claudemux -n -d` in that directory; unless the filter text is
+// exactly a listed project's name, it can also be started as-is and
+// resolves like a command-line query (project name, path, zoxide).
 const NEW_TIMEOUT_MS = 40000;
-let newProjects = null, newRoots = [], newBusy = false;
+// newLoadError holds the last failed GET's message, so the sheet says the
+// list couldn't load rather than that no roots are configured.
+let newProjects = null, newRoots = [], newBusy = false, newLoadError = '';
 function closeNewSheet() { $('newSheet').classList.add('hidden'); }
-async function openNewSheet() {
-  $('newFilter').value = '';
-  $('newSheet').classList.remove('hidden');
+async function loadProjects() {
+  newLoadError = '';
   renderNewSheet();
   try {
     const v = await api('/api/remote/projects');
     newProjects = v.projects || []; newRoots = v.roots || [];
   } catch (e) {
     newProjects = newProjects || [];
-    if (!handleWriteFailure(e)) toast('Couldn’t list projects: ' + e.message, { err: true });
+    newLoadError = e.message || 'request failed';
+    if (!handleWriteFailure(e)) toast('Couldn’t list projects: ' + newLoadError, { err: true });
   }
   renderNewSheet();
+}
+function openNewSheet() {
+  $('newFilter').value = '';
+  $('newSheet').classList.remove('hidden');
+  return loadProjects();
 }
 function pickRow(title, sub, go, onPick) {
   const r = el('button', 'row');
@@ -1054,12 +1069,16 @@ function renderNewSheet() {
   if (newProjects === null) { list.append(el('div', 'note', 'Loading projects…')); return; }
   const ql = q.toLowerCase();
   const hits = newProjects.filter(p => !ql || p.name.toLowerCase().includes(ql) || p.group.toLowerCase().includes(ql));
-  // Exact name matches first, then prefix, then the rest — the launcher's
-  // own tiers — so the top row is what typing the name would start.
+  // Exact name matches first, then prefix, then the rest — roughly the
+  // launcher's tiers (it also consults zoxide).
   const tier = p => { const n = p.name.toLowerCase(); return !ql ? 0 : n === ql ? 0 : n.startsWith(ql) ? 1 : 2; };
   if (ql) hits.sort((a, b) => tier(a) - tier(b));
   if (q && !hits.some(p => p.name.toLowerCase() === ql)) {
     list.append(pickRow('Start “' + q + '”', 'resolved like `claudemux ' + q + '`', 'Start', r => startNew({ query: q }, q, r)));
+  }
+  if (newLoadError) {
+    list.append(el('div', 'note', 'Couldn’t load projects (' + newLoadError + '). You can still type a name or path above.'));
+    if (!newProjects.length) return;
   }
   if (!newProjects.length) {
     list.append(el('div', 'note', newRoots.length
@@ -1091,6 +1110,9 @@ async function startNew(body, label, row) {
       pollQueue();
     } else if (!handleWriteFailure(e)) {
       toast(e.message, { err: true, duration: 6000 });
+      // The directory vanished or left the roots since the list loaded:
+      // refresh it (keeping the filter) so the stale row goes away.
+      if (e.code === 'unknown_dir') loadProjects();
     }
   } finally {
     newBusy = false; row.classList.remove('pick-busy');
@@ -1194,7 +1216,7 @@ $('skipBtn').onclick = () => {
   input.value = ''; autosize();
   pollQueue();
 };
-$('queueBtn').onclick = () => { S.pinned = null; S.current = null; pollQueue(); };
+$('queueBtn').onclick = () => { S.awaitNew = null; S.pinned = null; S.current = null; pollQueue(); };
 $('escBtn').onclick = () => {
   const s = byName(S.current); if (!s) return;
   doKey(s.name, '', 'Escape', false, s.waiting ? 'Dismissed' : 'Interrupted ' + s.name);

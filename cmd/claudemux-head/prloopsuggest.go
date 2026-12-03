@@ -8,7 +8,9 @@ import (
 // /pr-loop is the team's review command: it reviews the PR, fixes what the
 // review finds, repeats until clean and then marks a draft ready. So the
 // suggesters (the phone's webremotesuggest.go and the glasses'
-// remotesuggest.go) offer it in two cases, whatever the model says:
+// remotesuggest.go) offer it in two cases, whatever the model says (except
+// in a dialog, when a quick reply already is /pr-loop, or, on the phone
+// only, right after a /pr-loop run):
 //
 //   - the screen shows a draft PR: the next step for a draft is /pr-loop, so
 //     it leads the replies;
@@ -23,15 +25,24 @@ const prLoopLabel = "pr-loop"
 
 var (
 	// draftPRRE matches a draft PR on screen: "draft PR", "draft pull
-	// request", "PR #12 (draft)", "gh pr create --draft", GitHub's "isDraft":
-	// true. "Draft" alone is not enough: the remote's own word for a
-	// half-typed prompt is draft too.
-	draftPRRE = regexp.MustCompile(`(?i)\bdraft\s+(pr|pull\s+request)s?\b|\b(pr|pull\s+request)\b[^\n]{0,40}\(draft\)|gh\s+pr\s+(create|new)\b[^\n]*--draft\b|"isdraft"\s*:\s*true`)
+	// request", "PR #12 (draft)", "PR #5 as a draft", "gh pr create
+	// --draft", GitHub's "isDraft": true. "Draft" alone is not enough: the
+	// remote's own word for a half-typed prompt is draft too.
+	draftPRRE = regexp.MustCompile(`(?i)\bdraft\s+(pr|pull\s+request)s?\b|\b(pr|pull\s+request)\b[^\n]{0,40}\(draft\)|\b(pr|pull\s+request)\b[^\n]{0,40}\bas\s+a\s+draft\b|gh\s+pr\s+(create|new)\b[^\n]*--draft\b|"isdraft"\s*:\s*true`)
 	// prReadyRE spots a screen that says the PR has already left draft:
-	// /pr-loop's own ending, or `gh pr ready`.
-	prReadyRE = regexp.MustCompile(`(?i)\bmarked\b[^\n]{0,40}\bready\b|\bready for review\b|gh\s+pr\s+ready\b`)
-	// reviewRE matches a reply that asks for a review.
-	reviewRE = regexp.MustCompile(`(?i)\b(re-?)?review\b|^/(code-review|review|ultrareview|review-pr|pr-review-toolkit:review-pr)\b`)
+	// /pr-loop's own ending ("Marked PR #42 ready for review"), gh's
+	// `is marked as "ready for review"`, or `gh pr ready`. Only completed
+	// transitions count: advice such as "I'll mark it ready for review once
+	// CI passes" leaves the draft standing.
+	prReadyRE = regexp.MustCompile(`(?i)\b(marked|is\s+now)\b[^\n]{0,40}\bready for review\b|\bnow\s+ready for review\b|gh\s+pr\s+ready\b`)
+	// reviewRE matches a reply that asks for a review: an imperative at the
+	// start ("review the PR", "please re-review", "run a code review",
+	// "request a review") or a review slash command. A reply that merely
+	// mentions a review ("skip the review and merge", "address the review
+	// comments") does not match.
+	reviewRE = regexp.MustCompile(`(?i)^\s*(?:(?:please|now|then)[,\s]+)?(?:(?:re-?)?review\b|(?:run|do|request|get|start)\s+(?:a\s+|another\s+)?(?:full\s+|code\s+|pr\s+)?review\b)|^\s*/(code-review|review|ultrareview|review-pr|pr-review-toolkit:review-pr)\b`)
+	// prLoopArgRE is the one /pr-loop argument the phone keeps: a PR number.
+	prLoopArgRE = regexp.MustCompile(`^#?([0-9]+)$`)
 	// docReviewRE marks a review that is not of code: those keep their text.
 	docReviewRE = regexp.MustCompile(`(?i)\b(plan|spec|design|doc|docs|document|proposal|wording|copy|readme)\b`)
 )
@@ -71,10 +82,24 @@ func prLoopWanted(screen, lastPrompt string) bool {
 	return !isPRLoop(lastPrompt) && screenShowsDraftPR(screen)
 }
 
+// keptPRLoop reports whether a model's "/pr-loop <args>" reply is kept as
+// written: args must be a single PR number (N or #N) that the screen shows
+// as "#N" or "/pull/N". Anything else, a hallucinated number included, is
+// replaced by the bare chip.
+func keptPRLoop(text, screen string) bool {
+	args := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), prLoopReply))
+	m := prLoopArgRE.FindStringSubmatch(args)
+	if m == nil {
+		return false
+	}
+	return regexp.MustCompile(`(#|/pull/)` + m[1] + `\b`).MatchString(screen)
+}
+
 // webApplyPRLoop applies the /pr-loop rule to the phone's typed replies:
 // reviews become /pr-loop, and a draft PR on screen puts /pr-loop first.
 // Dialog replies are keys and are returned untouched. fixed are the replies
-// already on screen; /pr-loop is never added when it is one of them.
+// already on screen; when /pr-loop is one of them, items are returned
+// untouched: /pr-loop is not added and reviews are not converted either.
 func webApplyPRLoop(items []remoteSuggestion, dialog bool, screen, lastPrompt string, fixed []string) []remoteSuggestion {
 	if dialog {
 		return items
@@ -101,8 +126,11 @@ func webApplyPRLoop(items []remoteSuggestion, dialog bool, screen, lastPrompt st
 				continue
 			}
 			have = true
-			// A model's own /pr-loop with arguments (a PR number) is kept.
-			if isPRLoop(it.Text) {
+			// A model's own "/pr-loop N" is kept only when N is a PR
+			// number shown on screen (see keptPRLoop); otherwise it
+			// becomes the bare chip. Either way it is dropped when the
+			// draft chip already leads.
+			if isPRLoop(it.Text) && keptPRLoop(it.Text, screen) {
 				out = append(out, it)
 			} else {
 				out = append(out, chip)
@@ -117,8 +145,11 @@ func webApplyPRLoop(items []remoteSuggestion, dialog bool, screen, lastPrompt st
 	return out
 }
 
-// applyPRLoop is webApplyPRLoop for the glasses' plain-string replies,
-// capped at max.
+// applyPRLoop applies the draft-PR and review rules to the glasses'
+// plain-string replies (screen is the session's last message), capped at
+// max. Unlike webApplyPRLoop it has no last prompt, so it does not skip
+// right after a /pr-loop run, and no dialog or quick-reply guard (the
+// glasses have neither).
 func applyPRLoop(items []string, screen string, max int) []string {
 	var out []string
 	have := false

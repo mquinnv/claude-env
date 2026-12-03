@@ -938,9 +938,23 @@ func launchSession(ctx context.Context, query string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
+		detail := swLastLine(stderr.String())
+		// A killed launcher says only "signal: killed" (or whatever it last
+		// printed), neither of which tells the user it ran out of time — nor
+		// that it may have got as far as creating the session first.
+		if cerr := ctx.Err(); cerr != nil {
+			what := "cancelled"
+			if errors.Is(cerr, context.DeadlineExceeded) {
+				what = "timed out"
+			}
+			if detail != "" {
+				return "", fmt.Errorf("claudemux -d %s; a session may still have started: %w (%s)", what, cerr, detail)
+			}
+			return "", fmt.Errorf("claudemux -d %s; a session may still have started: %w", what, cerr)
+		}
 		// The launcher's stderr says why — an unresolved query, a tmux
 		// failure — and its last line beats a bare exit status.
-		if detail := swLastLine(stderr.String()); detail != "" {
+		if detail != "" {
 			return "", errors.New(detail)
 		}
 		return "", err

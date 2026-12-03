@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,7 +16,8 @@ import (
 
 // The phone remote's New button: GET /api/remote/projects lists what the
 // picker offers, POST /api/remote/new launches one. Both sit behind the
-// remote's bearer token like every other write (webremote.go register), and
+// remote's bearer token like every other /api/remote route (webremote.go
+// register), and
 // the launch goes through the same `claudemux -n -d` the lobby's new-session
 // prompt uses (launchSession), so a session started from the phone is built
 // exactly like one started at the desk.
@@ -28,6 +31,9 @@ type remoteProject struct {
 	Group string `json:"group"`
 }
 
+// remoteProjectsView is the projects response. Roots and each project's
+// Group are tildePath display labels; a project's Path is the identifier
+// the page sends back as dir.
 type remoteProjectsView struct {
 	Roots    []string        `json:"roots"`
 	Projects []remoteProject `json:"projects"`
@@ -43,9 +49,8 @@ const newSessionQueryRunes = 256
 // so its own children are listed too, and it is still offered itself, since
 // a grouping directory may be where someone wants a session. Hidden
 // directories are skipped, as findProject skips them. A path reachable from
-// two roots (~/Projects and ~/Projects/beejax/sites) is listed once, under
-// the first root that reaches it, matching the order findProject breaks
-// ties in.
+// two roots (~/Projects and ~/Projects/beejax) is listed once, under the
+// first root in config order that reaches it.
 func listRemoteProjects(roots []string) []remoteProject {
 	seen := map[string]bool{}
 	var out []remoteProject
@@ -125,6 +130,14 @@ func tildePath(p string) string {
 }
 
 func (r *webRemote) handleProjects(w http.ResponseWriter, req *http.Request) {
+	// listRemoteProjects skips an unreadable root silently (a configured
+	// root that doesn't exist yet is normal); anything else is worth a log
+	// line, or one broken root on a long-running server leaves no hint.
+	for _, d := range r.projectDirs {
+		if _, err := os.ReadDir(d); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			teardownLogf("remote: can't list project root %s: %v", d, err)
+		}
+	}
 	projects := listRemoteProjects(r.projectDirs)
 	if projects == nil {
 		projects = []remoteProject{}
@@ -136,45 +149,85 @@ func (r *webRemote) handleProjects(w http.ResponseWriter, req *http.Request) {
 	remoteJSON(w, remoteProjectsView{Roots: roots, Projects: projects})
 }
 
+// newSessionRequest is handleNew's body: exactly one of Dir, a path the
+// picker listed, or Query, free text the launcher resolves.
+type newSessionRequest struct {
+	Dir   string `json:"dir"`
+	Query string `json:"query"`
+}
+
+// launcherOnlySubcommands are first arguments the launcher (bin/claudemux)
+// dispatches itself before resolving a directory, on top of claudemux-head's
+// knownSubcommands, which it hands to the head.
+var launcherOnlySubcommands = []string{"switch", "setup"}
+
+// isLauncherSubcommand reports whether q, as the launcher's first argument,
+// would be run as a command rather than resolved as a project.
+func isLauncherSubcommand(q string) bool {
+	for _, list := range [][]string{launcherOnlySubcommands, knownSubcommands} {
+		for _, sub := range list {
+			if strings.EqualFold(q, sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// target validates the request and returns what to launch, or the HTTP
+// status, error code and message to refuse it with (status 0 on success).
+func (b newSessionRequest) target(r *webRemote) (target string, status int, code, msg string) {
+	dir := strings.TrimSpace(b.Dir)
+	query := strings.TrimSpace(b.Query)
+	switch {
+	case dir != "" && query != "":
+		return "", http.StatusBadRequest, "body", "send dir or query, not both"
+	case dir != "":
+		if !r.listedProject(dir) {
+			return "", http.StatusBadRequest, "unknown_dir", "that directory isn't under launch.project_dirs"
+		}
+		return dir, 0, "", ""
+	case query != "":
+		if hasControlRunes(query) || strings.ContainsAny(query, "\n\t") || utf8.RuneCountInString(query) > newSessionQueryRunes {
+			return "", http.StatusBadRequest, "query", "that isn't a project name or path"
+		}
+		if isLauncherSubcommand(query) {
+			return "", http.StatusBadRequest, "query", "that's a claudemux command, not a project"
+		}
+		return query, 0, "", ""
+	default:
+		return "", http.StatusBadRequest, "body", "pick a project"
+	}
+}
+
 // handleNew launches a session. The body names either dir, a path the
 // picker listed, or query, free text the launcher resolves as it does on
 // the command line (a directory, a project name, a zoxide match). dir is
 // checked against the listing, so a picker tap can only ever start what the
-// picker offered; query goes through the launcher's own resolution, behind
-// `--`, so it can never be read as a flag.
+// picker offered. query goes through the launcher's own resolution, behind
+// `--`, so it can never be read as a flag; a query that is exactly a
+// launcher subcommand (switch, setup, or one of knownSubcommands) is
+// refused, because the launcher would run that command instead.
 func (r *webRemote) handleNew(w http.ResponseWriter, req *http.Request) {
-	var body struct {
-		Dir   string `json:"dir"`
-		Query string `json:"query"`
-	}
+	var body newSessionRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&body); err != nil {
-		remoteError(w, http.StatusBadRequest, "body", "bad request body")
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			remoteError(w, http.StatusBadRequest, "body", "request too large")
+		} else {
+			remoteError(w, http.StatusBadRequest, "body", "bad request body")
+		}
 		return
 	}
-	dir := strings.TrimSpace(body.Dir)
-	query := strings.TrimSpace(body.Query)
-	var target string
-	switch {
-	case dir != "" && query != "":
-		remoteError(w, http.StatusBadRequest, "body", "send dir or query, not both")
-		return
-	case dir != "":
-		if !r.listedProject(dir) {
-			remoteError(w, http.StatusBadRequest, "unknown_dir", "that directory isn't under launch.project_dirs")
-			return
-		}
-		target = dir
-	case query != "":
-		if hasControlRunes(query) || strings.ContainsAny(query, "\n\t") || utf8.RuneCountInString(query) > newSessionQueryRunes {
-			remoteError(w, http.StatusBadRequest, "query", "that isn't a project name or path")
-			return
-		}
-		target = query
-	default:
-		remoteError(w, http.StatusBadRequest, "body", "pick a project")
+	target, status, code, msg := body.target(r)
+	if status != 0 {
+		remoteError(w, status, code, msg)
 		return
 	}
-	// One launch at a time: a double tap must not build two sessions.
+	// This serializes the remote's own launches: a concurrent request gets
+	// 409 busy rather than queueing behind the first. It does not coordinate
+	// with the lobby's new-session prompt; the page's newBusy guard covers
+	// the sequential double tap.
 	if !r.launchMu.TryLock() {
 		remoteError(w, http.StatusConflict, "busy", "a session is already starting")
 		return
@@ -182,8 +235,13 @@ func (r *webRemote) handleNew(w http.ResponseWriter, req *http.Request) {
 	defer r.launchMu.Unlock()
 	// The server's write timeout (webWriteTimeout) is shorter than a
 	// launch may take; this one response gets the launch's budget.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(swLaunchTimeout + 5*time.Second))
-	ctx, cancel := context.WithTimeout(req.Context(), swLaunchTimeout)
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(swLaunchTimeout + 5*time.Second)); err != nil {
+		teardownLogf("remote: can't extend the write deadline for a launch, so the response may be cut at the server's timeout: %v", err)
+	}
+	// The launch outlives the request: a phone that drops off mid-launch
+	// must not SIGKILL the launcher and leave a half-built session, so the
+	// context keeps the request's values but not its cancellation.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), swLaunchTimeout)
 	defer cancel()
 	name, err := r.launch(ctx, target)
 	if err != nil {

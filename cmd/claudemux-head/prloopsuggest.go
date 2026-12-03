@@ -51,6 +51,18 @@ var (
 	// transitions: "mark it ready for review" (future, active) does not
 	// match; a passive "once it's marked ready for review" would.
 	prReadyRE = regexp.MustCompile(`(?i)\b(marked|is\s+now)\b[^\n]{0,40}\bready for review\b|\bnow\s+ready for review\b|gh\s+pr\s+ready\b`)
+	// readyNegatedRE, matched against a ready mark's clause up to its word
+	// "ready", spots a negation at most three words before it ("It is not
+	// marked ready", "not yet marked ready", "isn't marked as ready"): such
+	// a mark does not end the draft. A negation further back ("with no tests
+	// and marked it ready") does not count.
+	readyNegatedRE = regexp.MustCompile(`(?i)\b(not|isn['’]t|no|never|yet)\b(\s+\S+){0,3}\s*$`)
+	// readyWordRE finds the word "ready" inside a prReadyRE hit.
+	readyWordRE = regexp.MustCompile(`(?i)ready`)
+	// draftArtifactRE, matched right after a draft mention, spots a draft
+	// PR's text being written rather than a PR: "draft PR description",
+	// "draft PR body", "Draft PR title: ...".
+	draftArtifactRE = regexp.MustCompile(`(?i)^\s*:?\s*(description|body|title|text|summary|message|template)s?\b`)
 	// reviewRE matches a reply that asks for a review: an imperative at the
 	// start ("review the PR", "please re-review", "run a code review",
 	// "request a review") or a review slash command. A reply that merely
@@ -60,11 +72,11 @@ var (
 	// prLoopArgRE is the one /pr-loop argument the phone keeps: a PR number.
 	prLoopArgRE = regexp.MustCompile(`^#?([0-9]+)$`)
 	// docReviewRE marks a review that may not be a code or PR review: it
-	// matches any of these words (a plan or doc, logs, output, errors)
-	// anywhere in the reply, not only as the thing reviewed, and such a
-	// review keeps its text. "error handling" is code, so suggestsCodeReview
+	// matches any of these words, singular or plural (a plan or doc, logs,
+	// output, errors, screenshots) anywhere in the reply, not only as the
+	// thing reviewed, and such a review keeps its text. "error handling" is code, so suggestsCodeReview
 	// strips it (errorHandlingRE) before this check.
-	docReviewRE = regexp.MustCompile(`(?i)\b(plan|spec|design|doc|docs|document|proposal|wording|copy|readme|log|logs|output|error|errors|trace|traces|result|results|screenshot)\b`)
+	docReviewRE = regexp.MustCompile(`(?i)\b(plans?|specs?|designs?|docs?|documents?|proposals?|wording|copy|readme|logs?|outputs?|errors?|traces?|results?|screenshots?)\b`)
 	// errorHandlingRE is "error handling" in a review request: a review of
 	// code, not of an error message.
 	errorHandlingRE = regexp.MustCompile(`(?i)\berrors?[\s-]+handling\b`)
@@ -76,15 +88,18 @@ var (
 // mention with no clause break (clauseBreakRE) in between, or draftOfferRE
 // between the clause's start and the mention. Text in other clauses of the
 // line ("Opened draft PR #42, want me to run /pr-loop?") does not matter.
-// Only the last counted mention matters: a ready mark in its clause (before
-// or after it, as in "Marked draft PR #42 ready for review"), later on its
-// line or on a later line means the draft is gone, unless that mark's line
-// has --undo. A ready mark in an earlier clause ("Marked PR #41 ready for
-// review; opened draft PR #42") is about another PR and does not count.
+// Nor does a draft PR's text being written ("Here's a draft PR description:",
+// draftArtifactRE). Only the last counted mention matters: a ready mark in
+// its clause (before or after it, as in "Marked draft PR #42 ready for
+// review"), later on its line or on a later line means the draft is gone,
+// unless that mark's line has --undo or the mark is negated
+// (readyNegatedRE: "It is not marked ready for review"). A ready mark in an
+// earlier clause ("Marked PR #41 ready for review; opened draft PR #42") is
+// about another PR and does not count.
 func screenShowsDraftPR(text string) bool {
 	last := -1
 	for _, loc := range draftPRRE.FindAllStringIndex(text, -1) {
-		if draftMentionIsOffer(text, loc[0], loc[1]) {
+		if draftMentionIsOffer(text, loc[0], loc[1]) || draftArtifactRE.MatchString(text[loc[1]:]) {
 			continue
 		}
 		last = loc[0]
@@ -94,10 +109,16 @@ func screenShowsDraftPR(text string) bool {
 	}
 	from := clauseStart(text, last)
 	for _, loc := range prReadyRE.FindAllStringIndex(text[from:], -1) {
-		start, end := lineBounds(text, from+loc[0])
-		if !strings.Contains(text[start:end], "--undo") {
-			return false
+		hit := from + loc[0]
+		start, end := lineBounds(text, hit)
+		if strings.Contains(text[start:end], "--undo") {
+			continue
 		}
+		ready := hit + readyWordRE.FindStringIndex(text[hit : from+loc[1]])[0]
+		if readyNegatedRE.MatchString(text[clauseStart(text, ready):ready]) {
+			continue
+		}
+		return false
 	}
 	return true
 }

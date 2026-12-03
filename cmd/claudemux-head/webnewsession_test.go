@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -105,7 +106,8 @@ func TestListRemoteProjectsSymlinks(t *testing.T) {
 
 func TestListRemoteProjectsCaseInsensitiveSort(t *testing.T) {
 	root := t.TempDir()
-	for _, d := range []string{"b", "A", "c"} {
+	// "B" < "a" byte-wise, so only a case-insensitive sort yields a, B, c.
+	for _, d := range []string{"B", "a", "c"} {
 		if err := os.MkdirAll(filepath.Join(root, d, ".git"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -114,7 +116,7 @@ func TestListRemoteProjectsCaseInsensitiveSort(t *testing.T) {
 	for _, p := range listRemoteProjects([]string{root}) {
 		names = append(names, p.Name)
 	}
-	if want := []string{"A", "b", "c"}; !reflect.DeepEqual(names, want) {
+	if want := []string{"a", "B", "c"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("names = %v, want %v", names, want)
 	}
 }
@@ -218,6 +220,16 @@ func TestLaunchSessionErrors(t *testing.T) {
 		t.Errorf("empty stdout: err = %v", err)
 	}
 
+}
+
+// A launcher that can't be run at all (not on PATH) must be told apart from
+// one that ran and failed: nothing can have started.
+func TestLaunchSessionLauncherNotFound(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	_, err := launchSession(context.Background(), "x")
+	if !errors.Is(err, errLauncherNotRun) {
+		t.Fatalf("err = %v, want it to wrap errLauncherNotRun", err)
+	}
 }
 
 // A launcher whose child outlives it keeps the output pipes open after the
@@ -448,6 +460,21 @@ func TestRemoteNewSessionLaunchTimeout(t *testing.T) {
 	rec := remoteDo(t, h, http.MethodPost, "/api/remote/new", testRemoteToken, map[string]string{"query": "x"})
 	if rec.Code != http.StatusGatewayTimeout || remoteCode(t, rec) != "launch_timeout" {
 		t.Errorf("got %d %s, want 504 launch_timeout", rec.Code, rec.Body)
+	}
+}
+
+func TestRemoteNewSessionLauncherMissing(t *testing.T) {
+	r, h, _ := newSessionRemote(t)
+	r.launch = func(ctx context.Context, q string) (string, error) {
+		return "", fmt.Errorf("%w: boom", errLauncherNotRun)
+	}
+	rec := remoteDo(t, h, http.MethodPost, "/api/remote/new", testRemoteToken, map[string]string{"query": "x"})
+	if rec.Code != http.StatusBadGateway || remoteCode(t, rec) != "launcher_missing" {
+		t.Fatalf("got %d %s, want 502 launcher_missing", rec.Code, rec.Body)
+	}
+	// Nothing started, so the page must not send the user off to the list.
+	if strings.Contains(rec.Body.String(), "check the list") {
+		t.Errorf("body = %s, should not say to check the list", rec.Body)
 	}
 }
 
@@ -823,7 +850,7 @@ func TestRemoteNewSessionPageAndServerAgreeOnCodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, code := range []string{"launch_timeout", "unknown_dir"} {
+	for _, code := range []string{"launch_timeout", "unknown_dir", "launcher_missing"} {
 		if !regexp.MustCompile(`\bcode\s*===\s*'` + code + `'`).MatchString(page) {
 			t.Errorf("the page never checks for code %q", code)
 		}
@@ -833,5 +860,37 @@ func TestRemoteNewSessionPageAndServerAgreeOnCodes(t *testing.T) {
 	}
 	if !strings.Contains(string(src), `"busy"`) {
 		t.Error(`webnewsession.go never emits code "busy"`)
+	}
+}
+
+// The page's fetch timeout must outlast the longest the server can take to
+// answer /api/remote/new: its write deadline (swLaunchTimeout plus the
+// margin in webnewsession.go), plus the WaitDelay launchSession may run past
+// its context deadline. Otherwise the page gives up on a launch that is
+// still going to answer.
+func TestRemoteNewSessionPageTimeoutExceedsServerBudget(t *testing.T) {
+	m := regexp.MustCompile(`NEW_TIMEOUT_MS\s*=\s*(\d+)`).FindStringSubmatch(string(webRemoteHTML))
+	if m == nil {
+		t.Fatal("the page has no NEW_TIMEOUT_MS")
+	}
+	pageMS, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile("webnewsession.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm := regexp.MustCompile(`swLaunchTimeout\s*\+\s*(\d+)\s*\*\s*time\.Second`).FindStringSubmatch(string(src))
+	if mm == nil {
+		t.Fatal("webnewsession.go has no `swLaunchTimeout + N*time.Second` write deadline")
+	}
+	margin, err := strconv.Atoi(mm[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := swLaunchTimeout + time.Duration(margin)*time.Second + swLaunchWaitDelay
+	if page := time.Duration(pageMS) * time.Millisecond; page <= budget {
+		t.Errorf("NEW_TIMEOUT_MS = %v, want more than the server's budget %v", page, budget)
 	}
 }

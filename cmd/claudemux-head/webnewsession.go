@@ -287,6 +287,13 @@ func (r *webRemote) handleNew(w http.ResponseWriter, req *http.Request) {
 			remoteError(w, http.StatusGatewayTimeout, "launch_timeout", "the launch timed out; a session may still have started, check the list")
 			return
 		}
+		if errors.Is(err, errLauncherNotRun) {
+			// The launcher never started, so no session can exist and
+			// there is nothing in the list to check.
+			teardownLogf("remote: new session for %q failed, the launcher didn't run: %v", target, err)
+			remoteError(w, http.StatusBadGateway, "launcher_missing", "the lobby "+truncateRunes(err.Error(), 200))
+			return
+		}
 		// The launcher creates the tmux session early and can still fail
 		// after it, so a session may exist despite the error.
 		teardownLogf("remote: new session for %q failed: %v", target, err)

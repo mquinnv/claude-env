@@ -1165,6 +1165,10 @@ async function startNew(body, label, row) {
       closeNewSheet();
       toast(e.message, { err: true, duration: 8000 });
       pollQueue();
+    } else if (e.code === 'launcher_missing') {
+      // The lobby can't run claudemux at all, so no session can exist:
+      // keep the sheet open and don't send the user to the list.
+      toast(e.message, { err: true, duration: 8000 });
     } else {
       // handleWriteFailure reads "gone" as a toast, but every other global
       // failure renders setup or an error page under the sheet.

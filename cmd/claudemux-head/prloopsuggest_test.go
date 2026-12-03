@@ -64,6 +64,24 @@ func TestScreenShowsDraftPR(t *testing.T) {
 		// "gh pr ready 7 --undo" match itself, so the ready phrase after it
 		// on the same line would hide the draft without the guard.
 		{"Opened draft PR #7\n$ gh pr ready 7 --undo  # is now ready for review", true},
+		// A negated ready mark does not hide the draft.
+		{"Created PR #42 as a draft. It is not marked ready for review.", true},
+		{"Opened draft PR #42 and it is not yet marked ready for review", true},
+		// A draft PR description, body or title being written is not a
+		// draft PR on screen.
+		{"Here's a draft PR description:", false},
+		{"I wrote the draft PR body below.", false},
+		{"Draft PR title: fix the thing", false},
+		// An em dash or a spaced hyphen ends the clause before the question.
+		{"Opened draft PR #42 — want me to run /pr-loop?", true},
+		{"Opened draft PR #42 - want me to run /pr-loop?", true},
+		// More offer words.
+		{"Should I open a draft PR", false},
+		{"I can open a draft PR", false},
+		{"I'm going to open a draft PR", false},
+		{"$ gh pr new --draft", true},
+		{"Converted it to a draft", true},
+		{"Opened draft PR #7\nPR #7 now ready for review", false},
 	} {
 		if got := screenShowsDraftPR(tc.screen); got != tc.want {
 			t.Errorf("%q: got %v, want %v", tc.screen, got, tc.want)
@@ -104,6 +122,22 @@ func TestSuggestsCodeReview(t *testing.T) {
 		{"then re-review", true},
 		// "error handling" is code, not an error message.
 		{"review the error handling", true},
+		// Plurals of non-code things are not code reviews either.
+		{"review the plans", false},
+		{"review the specs", false},
+		{"review the screenshots", false},
+		// Other review request forms.
+		{"now review the PR", true},
+		{"get another review", true},
+		{"start a full review", true},
+		{"do a pr review", true},
+		{"/ultrareview", true},
+		{"/review-pr", true},
+		// More non-code things to review.
+		{"review the README", false},
+		{"review the screenshot", false},
+		{"review the results", false},
+		{"review the stack trace", false},
 	} {
 		if got := suggestsCodeReview(tc.text); got != tc.want {
 			t.Errorf("%q: got %v, want %v", tc.text, got, tc.want)

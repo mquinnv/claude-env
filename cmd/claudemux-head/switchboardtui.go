@@ -934,6 +934,11 @@ const swLaunchTimeout = 30 * time.Second
 // stderr to close once it has exited or been killed.
 const swLaunchWaitDelay = 2 * time.Second
 
+// errLauncherNotRun marks a launchSession failure where the claudemux
+// launcher never started (e.g. not on the lobby's PATH under launchd), so no
+// session can exist and the caller can say so instead of "check the list".
+var errLauncherNotRun = errors.New("can't run claudemux")
+
 // launchSession runs `claudemux -n -d -- query` and returns the new
 // session's name. The lobby's new-session prompt and the phone remote's New
 // button (webnewsession.go) both launch through it.
@@ -972,6 +977,11 @@ func launchSession(ctx context.Context, query string) (string, error) {
 				return "", fmt.Errorf("claudemux -d %s; a session may still have started: %w (%s)", what, cerr, detail)
 			}
 			return "", fmt.Errorf("claudemux -d %s; a session may still have started: %w", what, cerr)
+		}
+		// The launcher never started (not found, not executable): there is
+		// no session to look for.
+		if cmd.ProcessState == nil {
+			return "", fmt.Errorf("%w: %w", errLauncherNotRun, err)
 		}
 		// The launcher's stderr says why — an unresolved query, a tmux
 		// failure — and its last line beats a bare exit status.

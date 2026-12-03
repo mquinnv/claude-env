@@ -144,6 +144,12 @@ type model struct {
 	// permit tracks whether the claude pane has confirmed the permission
 	// dialog the hook's marker (same dir) announced — see permit.go.
 	permit permitWatch
+	// quiet watches the pane for a dialog no hook announced, while the
+	// transcript is still and the state says busy (permit.go). quietBusy and
+	// quietLast are the inputs recompute saw, before any dialog override.
+	quiet     quietWatch
+	quietBusy bool
+	quietLast time.Time
 	// trust tracks whether the claude pane is showing the folder trust
 	// dialog, which blocks a session before any hook or transcript exists —
 	// see trust.go. claudeUnmapped is the poll's half of its gate: a claude
@@ -700,8 +706,12 @@ func (m *model) recomputeFromEvents(now time.Time) {
 	bgCount, bgOldest := m.bg.outstanding(now)
 	m.state = classifyState(m.allEvents, bgCount, bgOldest, m.bg.unsure(), now)
 	m.state = askOverride(m.state, m.allEvents, askMarkerTime(m.askDir, m.sessionID))
+	m.quietBusy = quietBusy(m.state)
+	m.quietLast = lastEventTime(m.allEvents)
+	m.quiet.rebind(m.quietBusy, m.quietLast)
 	permit := readPermitMarker(m.askDir, m.sessionID)
 	m.state = permitOverride(m.state, permit, m.permit.confirmed(permit))
+	m.state = quietOverride(m.state, m.quiet)
 	if !m.waitingSince.IsZero() {
 		// Waiting mode: no transcript exists yet, so classifyState's empty-ring
 		// "Idle" is a lie — nothing is waiting on the human, Claude is booting.
@@ -1732,6 +1742,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.permit.probing = true
 			cmds = append(cmds, permitProbeCmd(m.claudePane, permit.At))
 		}
+		if m.quiet.probeDue(m.quietBusy, m.quietLast, m.claudePane, now) {
+			m.quiet.probing = true
+			cmds = append(cmds, quietProbeCmd(m.claudePane, m.quiet.anchor))
+		}
 		if m.trust.probeDue(!m.waitingSince.IsZero(), m.claudeUnmapped, m.claudePane, now) {
 			m.trust.started(now)
 			cmds = append(cmds, trustProbeCmd(m.claudePane))
@@ -1926,6 +1940,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case permitProbeMsg:
 		m.permit.observe(msg.at, msg.up, msg.ok)
+		return m, nil
+
+	case quietProbeMsg:
+		m.quiet.observe(msg.anchor, msg.up, msg.ok, time.Now())
 		return m, nil
 
 	case trustProbeMsg:

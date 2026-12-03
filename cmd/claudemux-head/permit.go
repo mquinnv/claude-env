@@ -207,3 +207,151 @@ func permitProbeCmd(pane string, at time.Time) tea.Cmd {
 		return permitProbeMsg{at: at, up: permissionDialogUp(out), ok: true}
 	}
 }
+
+// The permit marker is not always there to say when to look. The hook may
+// never fire for a dialog (Claude Code does not document PermissionRequest for
+// a background subagent's dialog, or for its sensitive-file safety check), and
+// a marker can be lost. A dialog from a subagent then sits under a row that
+// reads Thinking, Tool or Background for as long as nobody looks at the pane:
+// CRM-888 sat for fifteen hours like that.
+//
+// What every such session has in common is a transcript that has stopped
+// moving while the state says work is happening. quietWatch probes the pane
+// only then, backing off while nothing is found, so a session that is busy and
+// writing costs nothing, and a quiet one costs one capture every few minutes.
+
+// quietAfter is how long the transcript must be still before the pane is
+// looked at. Long enough that a session streaming a reply is never probed.
+const quietAfter = 30 * time.Second
+
+// quietProbeFirst is the interval after the first miss; it doubles on each
+// miss up to quietProbeMax.
+const (
+	quietProbeFirst = 15 * time.Second
+	quietProbeMax   = 2 * time.Minute
+)
+
+// quietProbeWhileUp is the interval while a dialog is on screen, so its answer
+// is noticed quickly.
+const quietProbeWhileUp = 3 * time.Second
+
+// quietWatch remembers what the pane has shown since the transcript last
+// moved. anchor is the newest transcript timestamp; when it changes the watch
+// starts over, since a moving transcript means the session is not blocked.
+type quietWatch struct {
+	anchor   time.Time
+	nextAt   time.Time
+	interval time.Duration
+	up       bool      // a dialog was on screen at the last capture
+	upSince  time.Time // when this process first saw the current dialog
+	probing  bool
+}
+
+// quietBusy reports whether s is a state that a hidden dialog would masquerade
+// as: one the switchboard shows as working. Idle, Asking and Awaiting already
+// point the human at the session.
+func quietBusy(s State) bool {
+	switch s.Kind {
+	case StateTool, StateThinking, StateBackground, StateUnsure:
+		return true
+	}
+	return false
+}
+
+// rebind restarts the watch when the session stopped being busy or the
+// transcript moved.
+func (w *quietWatch) rebind(busy bool, last time.Time) {
+	if !busy || last.IsZero() {
+		*w = quietWatch{probing: w.probing}
+		return
+	}
+	if !w.anchor.Equal(last) {
+		*w = quietWatch{anchor: last, nextAt: last.Add(quietAfter), probing: w.probing}
+	}
+}
+
+// probeDue reports whether the pane should be captured now.
+func (w *quietWatch) probeDue(busy bool, last time.Time, pane string, now time.Time) bool {
+	w.rebind(busy, last)
+	if pane == "" || w.anchor.IsZero() || w.probing {
+		return false
+	}
+	return !now.Before(w.nextAt)
+}
+
+// observe records one capture taken for anchor. A capture for an anchor the
+// watch has since moved past says nothing about the present. A failed capture
+// keeps the current interval.
+func (w *quietWatch) observe(anchor time.Time, up, ok bool, now time.Time) {
+	w.probing = false
+	if !w.anchor.Equal(anchor) {
+		return
+	}
+	switch {
+	case !ok:
+	case up:
+		if !w.up {
+			w.upSince = now
+		}
+		w.up = true
+		w.interval = quietProbeWhileUp
+	default:
+		w.up = false
+		switch {
+		case w.interval < quietProbeFirst:
+			w.interval = quietProbeFirst
+		case w.interval < quietProbeMax:
+			w.interval = min(2*w.interval, quietProbeMax)
+		}
+	}
+	if w.interval == 0 {
+		w.interval = quietProbeFirst
+	}
+	w.nextAt = now.Add(w.interval)
+}
+
+// quietOverride upgrades a busy state to Awaiting while the quiet watch has a
+// dialog on screen.
+func quietOverride(s State, w quietWatch) State {
+	if !w.up || !quietBusy(s) {
+		return s
+	}
+	name := ""
+	if s.Kind == StateTool {
+		name = s.ToolName
+	}
+	return State{Kind: StateAwaiting, ToolName: name, Since: w.upSince, Anchored: true}
+}
+
+// lastEventTime is the newest parseable timestamp in events, bookkeeping
+// records included: any write means the session is not stuck.
+func lastEventTime(events []Event) time.Time {
+	var last time.Time
+	for i := len(events) - 1; i >= 0 && i >= len(events)-50; i-- {
+		if t := parseTimestamp(events[i].Timestamp); t.After(last) {
+			last = t
+		}
+	}
+	return last
+}
+
+// quietProbeMsg is one quiet-watch capture, tagged with the anchor it was
+// taken for.
+type quietProbeMsg struct {
+	anchor time.Time
+	up     bool
+	ok     bool
+}
+
+// quietProbeCmd captures the claude pane for the quiet watch.
+func quietProbeCmd(pane string, anchor time.Time) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := swTmux(ctx, "capture-pane", "-p", "-t", pane)
+		if err != nil {
+			return quietProbeMsg{anchor: anchor}
+		}
+		return quietProbeMsg{anchor: anchor, up: permissionDialogUp(out), ok: true}
+	}
+}

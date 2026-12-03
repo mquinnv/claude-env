@@ -34,6 +34,7 @@
   body.offline { opacity: .55; }
   header { margin-bottom: 14px; }
   h1 { font-size: 20px; margin: 0 0 4px; }
+  #newlink { float: right; margin-top: -28px; font-size: 14px; font-weight: 600; color: inherit; text-decoration: none; padding: 4px 10px; border: 1px solid currentColor; border-radius: 999px; opacity: .8; }
   #headline { font-size: 18px; margin: 8px 0 2px; overflow-wrap: anywhere; }
   #headline-meta, .meta, footer { color: var(--dim); font-size: 13px; }
   #headline-meta.stale { color: var(--wait); }
@@ -126,6 +127,7 @@
 <body>
 <header>
   <h1>claudemux fleet</h1>
+  <a id="newlink" href="/remote#new" hidden>＋ New session</a>
   <div id="headline">loading…</div>
   <div id="headline-meta"></div>
   <div class="gauges" id="gauges"></div>
@@ -138,6 +140,19 @@
 <script>
 (function () {
   'use strict';
+  // The New session link leads to the phone remote's picker, which only
+  // exists when web.control is on: show it once /remote answers. A 404
+  // means web.control is off; with the glasses remote on, the probe is
+  // redirected to /remote/ and gets 401 instead. Either way the link stays
+  // hidden (expected, not logged); any other failure hides the link until
+  // reload, so warn about it.
+  fetch('/remote', { method: 'HEAD' }).then(function (r) {
+    if (r.ok) {
+      document.getElementById('newlink').hidden = false;
+    } else if (r.status !== 404 && r.status !== 401) {
+      console.warn('remote probe: unexpected status', r.status);
+    }
+  }).catch(function (e) { console.warn('remote probe failed:', e); });
   var POLL_MS = 3000;
   var STALE_POLL_MS = 15000;
 

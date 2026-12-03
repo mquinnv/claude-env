@@ -166,6 +166,7 @@ Otherwise the session finished a turn and is waiting for the next prompt. Each r
 - answers the assistant's last question directly if it asked one ("use postgres", "yes, both"), never asks a question back
 - moves the work forward; varied, not four phrasings of the same thing
 - no pleasantries, no quotes, no trailing period
+- when the screen shows a draft PR, or when you would suggest reviewing code or a PR, suggest /pr-loop instead (it reviews, fixes the findings and marks the draft ready)
 The label is the reply shortened to a few words.
 
 Never repeat one of the fixed replies you are given; they are already on screen.`
@@ -247,6 +248,7 @@ func (s *Summarizer) SuggestWebReplies(ctx context.Context, sess swSession, scre
 		if n := drops.total(); n > 0 {
 			teardownLogf("remote: suggest for %s: model returned %d replies, cleaning dropped %d (%s)", sess.Name, len(out.Replies), n, drops)
 		}
+		clean = webApplyPRLoop(clean, dialog, screen, sess.Prompt, fixed)
 		if len(clean) == 0 {
 			return nil, &suggestError{suggestErrNoReplies, fmt.Sprintf("no usable suggestions (%d returned, all dropped: %s)", len(out.Replies), drops)}
 		}

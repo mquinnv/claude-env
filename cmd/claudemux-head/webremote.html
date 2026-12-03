@@ -184,6 +184,14 @@ main {
 }
 .sheet-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; position: sticky; top: 0; background: var(--bg); padding: 6px 0; z-index: 1; }
 .sheet-title { font-weight: 700; font-size: 20px; flex: 1; }
+.pick-filter {
+  width: 100%; font: 16px -apple-system, system-ui, sans-serif; /* 16px: iOS won't zoom */
+  padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--text); margin: 4px 0 4px; outline: none;
+}
+.pick-filter:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)); }
+.row.pick-busy { opacity: .55; pointer-events: none; }
+.row-go { color: var(--dim); font-size: 13px; flex: none; }
 
 /* ---------- composer ---------- */
 .composer {
@@ -260,6 +268,7 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   <span class="count" id="count">…</span>
   <span class="spacer"></span>
   <button class="hbtn on" id="conductBtn" aria-pressed="true" title="Walk the waiting queue">▶ Conduct</button>
+  <button class="hbtn" id="newBtn" aria-label="New session" title="New session">＋</button>
   <button class="hbtn" id="listBtn" aria-label="All sessions">☰</button>
 </header>
 
@@ -287,6 +296,15 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
     <button class="hbtn" id="sheetClose">Done</button>
   </div>
   <div id="sheetList"></div>
+</div>
+
+<div class="sheet hidden" id="newSheet">
+  <div class="sheet-head">
+    <span class="sheet-title">New session</span>
+    <button class="hbtn" id="newClose">Cancel</button>
+  </div>
+  <input class="pick-filter" id="newFilter" type="search" placeholder="Filter projects, or type a name or path" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go">
+  <div id="newList"></div>
 </div>
 
 <div id="toastHost"></div>
@@ -321,6 +339,12 @@ const NO_STORE_MSG = 'This browser won’t let the page remember the token, so y
 // browser's global history may still hold the original URL. Fragments never
 // reach the server.
 let hashToken = '', hashTokenError = '', storeFailed = false;
+// #new (from the status page's New session link) opens the picker once:
+// right away when a token is already known, otherwise as soon as one is
+// entered in setup (openPendingNewSheet); a wrong token then fails the
+// projects request like any other call.
+let wantNewSheet = /(^#|&)new(&|$)/.test(location.hash);
+if (wantNewSheet && !/token=/.test(location.hash)) history.replaceState(null, '', location.pathname);
 (function adoptHashToken() {
   const m = location.hash.match(/token=([^&]+)/);
   if (!m) return;
@@ -355,10 +379,10 @@ class ApiError extends Error {
   constructor(status, code, message) { super(message); this.status = status; this.code = code; }
 }
 const API_TIMEOUT_MS = 10000;
-async function api(path, body) {
+async function api(path, body, timeoutMs) {
   const isPost = body !== undefined;
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), API_TIMEOUT_MS);
+  const timer = setTimeout(() => ctl.abort(), timeoutMs || API_TIMEOUT_MS);
   const opts = { headers: { 'Authorization': 'Bearer ' + token }, signal: ctl.signal };
   if (isPost) {
     opts.method = 'POST';
@@ -408,6 +432,23 @@ const isHeld = s => (S.skipped.get(s.name) === s.episode) || (S.answered.get(s.n
 // screen out from under your thumbs. A deferred session is skipped, like
 // a held one, unless a draft holds it.
 function pickCurrent() {
+  // A session just started from the New sheet is opened as soon as the
+  // fleet lists it (the lobby's poll may take a moment to see it). The
+  // switch waits while a reply is half-typed in the composer; Back to queue
+  // or opening another session (openSession) cancels it, and it gives up
+  // 30s after the launch returns (S.awaitNew.until).
+  if (S.awaitNew) {
+    const drafting = $('input').value.trim() !== '';
+    const listed = byName(S.awaitNew.name);
+    if (listed && !drafting) {
+      S.pinned = S.awaitNew.name; S.awaitNew = null;
+    } else if (Date.now() > S.awaitNew.until) {
+      toast(listed
+        ? S.awaitNew.name + ' is ready under ☰'
+        : S.awaitNew.name + ' started but isn’t listed yet; it will show up under ☰', { duration: 6000 });
+      S.awaitNew = null;
+    }
+  }
   if (S.pinned) {
     if (byName(S.pinned)) return S.pinned;
     S.pinned = null;
@@ -723,6 +764,7 @@ function renderSetup(isSetupErr) {
     token = v; S.setupError = '';
     if (!store.set(TOKEN_KEY, v)) toast(NO_STORE_MSG, { err: true, duration: 6000 });
     pollQueue();
+    openPendingNewSheet();
   };
   input.addEventListener('keydown', e => { if (e.key === 'Enter') go.click(); });
   box.append(input, go);
@@ -768,6 +810,7 @@ function sessionRow(s) {
 }
 
 function openSession(name) {
+  S.awaitNew = null;
   S.pinned = name; S.current = name; S.detail = null; S.detailError = ''; S.screenTall = false;
   closeSheet(); render(); pollDetail();
   window.scrollTo(0, 0);
@@ -991,6 +1034,173 @@ function closeSheet() { $('sheet').classList.add('hidden'); }
 $('listBtn').onclick = () => { renderSheet(); $('sheet').classList.remove('hidden'); };
 $('sheetClose').onclick = closeSheet;
 
+// ---------- new-session sheet ----------
+// Projects come from launch.project_dirs (GET /api/remote/projects). A tap
+// starts `claudemux -n -d` in that directory. Filter text that isn't exactly
+// a listed project's name gets its own Start row (after any matches) and is
+// resolved like a command-line query (project name, path, zoxide).
+// Must exceed the server's launch budget (swLaunchTimeout, 30s) plus its 5s
+// write-deadline margin, so the page gets launch_timeout instead of aborting first.
+const NEW_TIMEOUT_MS = 40000;
+// newLoadError holds the last failed GET's message, so the sheet says the
+// list couldn't load rather than that no roots are configured.
+// newRootErrors lists roots the lobby couldn't read ("~/Projects: permission
+// denied"), shown at the top so an empty list isn't mistaken for no projects.
+// newLoadSeq drops a projects response that a later request superseded
+// (openNewSheet and the unknown_dir reload can overlap).
+// newBusy holds the label of the launch in flight ('' when idle), so a
+// second tap says what it's waiting on instead of doing nothing.
+// newKeepFilter keeps the typed text for the next open after a failed launch.
+let newProjects = null, newRoots = [], newRootErrors = [], newBusy = '', newLoadError = '', newLoadSeq = 0, newKeepFilter = false;
+function closeNewSheet() { $('newSheet').classList.add('hidden'); }
+// The sheet covers the whole page, so a failure that renders setup or an
+// error page underneath must close it to be seen. A refused token (401) or
+// a lobby that isn't set up for the remote (503 setup) re-arms the picker to
+// reopen once a token is entered in setup.
+function closeNewSheetFor(e) {
+  closeNewSheet();
+  if (e.code === 'token' || e.code === 'setup') wantNewSheet = true;
+}
+async function loadProjects() {
+  const seq = ++newLoadSeq;
+  newLoadError = '';
+  renderNewSheet();
+  try {
+    const v = await api('/api/remote/projects');
+    if (seq !== newLoadSeq) return;
+    newProjects = v.projects || []; newRoots = v.roots || []; newRootErrors = v.root_errors || [];
+  } catch (e) {
+    if (seq !== newLoadSeq) return;
+    newProjects = newProjects || [];
+    newLoadError = e.message || 'request failed';
+    // Offline keeps the sheet open with its note (a typed name can still
+    // be tried once the lobby is back); other global failures close it.
+    if (e.code !== 'offline' && isGlobalFailure(e)) closeNewSheetFor(e);
+    if (!handleWriteFailure(e)) toast('Couldn’t list projects: ' + newLoadError, { err: true });
+  }
+  renderNewSheet();
+}
+function openPendingNewSheet() {
+  if (!wantNewSheet) return;
+  wantNewSheet = false;
+  openNewSheet();
+}
+function openNewSheet() {
+  if (!newKeepFilter) $('newFilter').value = '';
+  newKeepFilter = false;
+  $('newSheet').classList.remove('hidden');
+  return loadProjects();
+}
+function pickRow(title, sub, go, onPick) {
+  const r = el('button', 'row');
+  const mid = el('div', 'row-main');
+  mid.append(el('div', 'row-name', title));
+  if (sub) mid.append(el('div', 'row-sub', sub));
+  r.append(mid, el('span', 'row-go', go));
+  r.onclick = () => onPick(r);
+  return r;
+}
+function renderNewSheet() {
+  const list = $('newList'); list.textContent = '';
+  const q = $('newFilter').value.trim();
+  const startFree = r => startNew({ query: q }, q, r);
+  const freeSub = 'resolved like `claudemux ' + q + '`';
+  // While the list loads, a typed name can still be started (Enter clicks it).
+  if (newProjects === null) {
+    if (q) list.append(pickRow('Start “' + q + '”', freeSub, 'Start', startFree));
+    list.append(el('div', 'note', 'Loading projects…'));
+    return;
+  }
+  const ql = q.toLowerCase();
+  const hits = newProjects.filter(p => !ql || p.name.toLowerCase().includes(ql) || p.group.toLowerCase().includes(ql));
+  // Exact name matches first, then prefix, then the rest — roughly the
+  // launcher's tiers (it also consults zoxide).
+  const tier = p => { const n = p.name.toLowerCase(); return !ql ? 0 : n === ql ? 0 : n.startsWith(ql) ? 1 : 2; };
+  if (ql) hits.sort((a, b) => tier(a) - tier(b));
+  // The free-text row goes after any matches, so Enter (which clicks the
+  // first row) takes the top match; with no matches it is the first row.
+  const freeRow = q && !hits.some(p => p.name.toLowerCase() === ql)
+    ? pickRow('Start “' + q + '”', freeSub, 'Start', startFree)
+    : null;
+  if (freeRow && !hits.length) list.append(freeRow);
+  newRootErrors.forEach(msg => list.append(el('div', 'note bad', 'Couldn’t read ' + msg)));
+  if (newLoadError) {
+    list.append(el('div', 'note', 'Couldn’t load projects (' + newLoadError + '). You can still type a name or path above.'));
+    if (!newProjects.length) return;
+  }
+  if (!newProjects.length) {
+    // Roots already reported as unreadable aren't also "empty".
+    const unread = r => newRootErrors.some(m => m.startsWith(r + ':'));
+    const readable = newRoots.filter(r => !unread(r));
+    if (readable.length) list.append(el('div', 'note', 'No projects found under ' + readable.join(', ') + '.'));
+    else if (!newRoots.length) list.append(el('div', 'note', 'No project roots configured. Set launch.project_dirs in the claudemux config to get a picker; until then, type a name or path above.'));
+    return;
+  }
+  let group = null;
+  hits.forEach(p => {
+    if (!ql && p.group !== group) { group = p.group; list.append(el('div', 'group-label', group)); }
+    list.append(pickRow(p.name, ql ? p.group : '', 'Start', r => startNew({ dir: p.path }, p.name, r)));
+  });
+  if (freeRow && hits.length) list.append(freeRow);
+  if (!hits.length && !q) list.append(el('div', 'note', 'No projects.'));
+}
+async function startNew(body, label, row) {
+  if (newBusy) { toast('Already starting ' + newBusy + '…', { duration: 2000 }); return; }
+  newBusy = label; row.classList.add('pick-busy');
+  const go = row.querySelector('.row-go'); if (go) go.textContent = 'Starting…';
+  try {
+    const res = await api('/api/remote/new', body, NEW_TIMEOUT_MS);
+    closeNewSheet();
+    toast('Started ' + res.name, { duration: 2000 });
+    S.awaitNew = { name: res.name, until: Date.now() + 30000 };
+    pollQueue();
+  } catch (e) {
+    if (e.code === 'unconfirmed') {
+      closeNewSheet();
+      toast('Couldn’t confirm ' + label + ' started; check the session list before trying again', { err: true, duration: 8000 });
+      pollQueue();
+    } else if (e.code === 'launch_timeout') {
+      // The launch may still have started a session: like "unconfirmed",
+      // close the sheet so a second tap doesn't start a duplicate.
+      closeNewSheet();
+      toast(e.message, { err: true, duration: 8000 });
+      pollQueue();
+    } else if (e.code === 'launcher_missing') {
+      // The lobby can't run claudemux at all, so no session can exist:
+      // keep the sheet open and don't send the user to the list.
+      toast(e.message, { err: true, duration: 8000 });
+    } else {
+      // handleWriteFailure reads "gone" as a toast, but every other global
+      // failure renders setup or an error page under the sheet.
+      if (e.code !== 'gone' && isGlobalFailure(e)) closeNewSheetFor(e);
+      if (!handleWriteFailure(e)) {
+        toast(e.message, { err: true, duration: 6000 });
+        // The directory vanished or left the roots since the list loaded:
+        // refresh it (keeping the filter) so the stale row goes away.
+        if (e.code === 'unknown_dir') loadProjects();
+        // A failed launch may still have left a session behind (the server
+        // says to check the list): close the sheet so the list is in view
+        // (keeping the typed text for the next open) and refresh it.
+        if (e.code === 'launch') { newKeepFilter = true; closeNewSheet(); pollQueue(); }
+      }
+    }
+  } finally {
+    newBusy = ''; row.classList.remove('pick-busy');
+    if (go) go.textContent = 'Start';
+  }
+}
+$('newBtn').onclick = openNewSheet;
+$('newClose').onclick = closeNewSheet;
+$('newFilter').addEventListener('input', renderNewSheet);
+$('newFilter').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.isComposing) return;
+  e.preventDefault();
+  // An empty filter would launch whichever project happens to be listed first.
+  if ($('newFilter').value.trim() === '') return;
+  const first = $('newList').querySelector('button.row');
+  if (first) first.click();
+});
+
 // ---------- toast & confirm ----------
 // The Undo toast (slot 'undo') lives in its own host, so an ordinary
 // toast never clears it; while one is pending, others sit above it.
@@ -1078,7 +1288,7 @@ $('skipBtn').onclick = () => {
   input.value = ''; autosize();
   pollQueue();
 };
-$('queueBtn').onclick = () => { S.pinned = null; S.current = null; pollQueue(); };
+$('queueBtn').onclick = () => { S.awaitNew = null; S.pinned = null; S.current = null; pollQueue(); };
 $('escBtn').onclick = () => {
   const s = byName(S.current); if (!s) return;
   doKey(s.name, '', 'Escape', false, s.waiting ? 'Dismissed' : 'Interrupted ' + s.name);
@@ -1124,6 +1334,7 @@ if (window.visualViewport) {
 
 render();
 if (token) pollQueue(); else probeSetup();
+if (token) openPendingNewSheet();
 if (storeFailed) toast(NO_STORE_MSG, { err: true, duration: 6000 });
 })();
 </script>

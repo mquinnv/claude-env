@@ -918,28 +918,83 @@ func swLastLine(out string) string {
 // The fleet list needs no help picking the session up; the next poll sees it.
 func swCreateCmd(query string) tea.Cmd {
 	return func() tea.Msg {
-		// Generous timeout: the launcher shells out to tmux, git, and config
-		// lookups. Its op_env wait (1Password prompt + read) is backgrounded and doesn't hold the
-		// -d exit up.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), swLaunchTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "claudemux", "-n", "-d", "--", query)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		if err := cmd.Run(); err != nil {
-			// The launcher's stderr says why — an unresolved query, a tmux
-			// failure — and its last line beats a bare exit status.
-			if detail := swLastLine(stderr.String()); detail != "" {
-				return swCreateMsg{err: errors.New(detail)}
-			}
-			return swCreateMsg{err: err}
-		}
-		name := swLastLine(stdout.String())
-		if name == "" {
-			return swCreateMsg{err: errors.New("claudemux -d printed no session name")}
-		}
-		return swCreateMsg{name: name}
+		name, err := launchSession(ctx, query)
+		return swCreateMsg{name: name, err: err}
 	}
+}
+
+// swLaunchTimeout is generous: the launcher shells out to tmux, git, and
+// config lookups. Its op_env wait (1Password prompt + read) is backgrounded
+// and doesn't hold the -d exit up.
+const swLaunchTimeout = 30 * time.Second
+
+// swLaunchWaitDelay bounds how long Run waits for the launcher's stdout and
+// stderr to close once it has exited or been killed.
+const swLaunchWaitDelay = 2 * time.Second
+
+// errLauncherNotRun marks a launchSession failure where the claudemux
+// launcher never started (e.g. not on the lobby's PATH under launchd), so no
+// session can exist and the caller can say so instead of "check the list".
+var errLauncherNotRun = errors.New("can't run claudemux")
+
+// launchSession runs `claudemux -n -d -- query` and returns the new
+// session's name. The lobby's new-session prompt and the phone remote's New
+// button (webnewsession.go) both launch through it.
+func launchSession(ctx context.Context, query string) (string, error) {
+	cmd := exec.CommandContext(ctx, "claudemux", "-n", "-d", "--", query)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	// A child of the launcher that inherited the pipes must not keep Run
+	// blocked: after the launcher exits, or is killed at the deadline
+	// (SIGKILL reaches only the launcher), Run waits at most WaitDelay for
+	// the pipes to close.
+	cmd.WaitDelay = swLaunchWaitDelay
+	err := cmd.Run()
+	// The launcher exited 0 (a child may still hold its pipes): the session
+	// was started and its name is already on stdout, so that is a success —
+	// even if the WaitDelay pushed Run past the deadline.
+	if cmd.ProcessState != nil && cmd.ProcessState.Success() && (err == nil || errors.Is(err, exec.ErrWaitDelay)) {
+		if name := swLastLine(stdout.String()); name != "" {
+			return name, nil
+		}
+		if ctx.Err() == nil {
+			err = nil
+		}
+	}
+	if err != nil {
+		detail := swLastLine(stderr.String())
+		// A killed launcher says only "signal: killed" (or whatever it last
+		// printed), neither of which tells the user it ran out of time — nor
+		// that it may have got as far as creating the session first.
+		if cerr := ctx.Err(); cerr != nil {
+			what := "cancelled"
+			if errors.Is(cerr, context.DeadlineExceeded) {
+				what = "timed out"
+			}
+			if detail != "" {
+				return "", fmt.Errorf("claudemux -d %s; a session may still have started: %w (%s)", what, cerr, detail)
+			}
+			return "", fmt.Errorf("claudemux -d %s; a session may still have started: %w", what, cerr)
+		}
+		// The launcher never started (not found, not executable): there is
+		// no session to look for.
+		if cmd.ProcessState == nil {
+			return "", fmt.Errorf("%w: %w", errLauncherNotRun, err)
+		}
+		// The launcher's stderr says why — an unresolved query, a tmux
+		// failure — and its last line beats a bare exit status.
+		if detail != "" {
+			return "", errors.New(detail)
+		}
+		return "", err
+	}
+	name := swLastLine(stdout.String())
+	if name == "" {
+		return "", errors.New("claudemux -d printed no session name")
+	}
+	return name, nil
 }
 
 // swSwitchCmd moves a client. Fire-and-forget: if tmux refuses (client went

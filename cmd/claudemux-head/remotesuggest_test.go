@@ -186,3 +186,27 @@ func TestSuggestSystemPromptForbidsStandingPermission(t *testing.T) {
 		}
 	}
 }
+
+// SuggestReplies runs the glasses' replies through applyPRLoop: a review
+// becomes /pr-loop, a draft PR on screen puts it first, a bare /pr-loop from
+// the model survives the safety filter, and other replies are untouched.
+func TestSuggestRepliesPRLoop(t *testing.T) {
+	cases := map[string]struct {
+		model, last string
+		want        []string
+	}{
+		"draft and review": {"review the PR\nmerge it", "Opened draft PR #3", []string{"/pr-loop", "merge it"}},
+		"bare pr-loop":     {"/pr-loop\nmerge it", "all done", []string{"/pr-loop", "merge it"}},
+		"no review":        {"fix the test", "all done", []string{"fix the test"}},
+	}
+	for name, c := range cases {
+		d := &fakeDoer{body: suggestResponse(c.model)}
+		got, err := testSummarizer(d).SuggestReplies(context.Background(), c.last)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+	}
+}

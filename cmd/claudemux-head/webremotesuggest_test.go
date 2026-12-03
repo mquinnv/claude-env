@@ -868,3 +868,93 @@ func TestRemoteSuggestionsNoRepliesBackoff(t *testing.T) {
 	c.ensure(s, nil, func() string { return "screen" })
 	waitFor(t, "the retry", func() bool { return gen.count() == 2 && c.get(s).Status == suggestStatusError })
 }
+
+// TestSuggestWebRepliesPRLoop pins where SuggestWebReplies applies the
+// /pr-loop rule: after cleaning, before the no-usable-replies check, with
+// sess.Prompt as the developer's last prompt.
+func TestSuggestWebRepliesPRLoop(t *testing.T) {
+	chip := remoteSuggestion{Label: prLoopLabel, Text: prLoopReply}
+	merge := remoteSuggestion{Label: "m", Text: "merge it"}
+	const draftScreen = "● Opened draft PR #7\n"
+	cases := []struct {
+		name    string
+		replies []remoteSuggestion
+		prompt  string
+		screen  string // empty means draftScreen
+		state   string // empty means Idle
+		fixed   []string
+		want    []remoteSuggestion
+	}{
+		{
+			// The draft PR makes the chip lead; the review folds into it.
+			name:    "draft chip leads, review folds into it",
+			replies: []remoteSuggestion{{Label: "r", Text: "review the PR"}, merge},
+			want:    []remoteSuggestion{chip, merge},
+		},
+		{
+			// No draft on screen: the review reply is converted in place.
+			name:    "review converted in place without a draft",
+			replies: []remoteSuggestion{{Label: "r", Text: "review the PR"}, merge},
+			screen:  "● All tests pass\n",
+			want:    []remoteSuggestion{chip, merge},
+		},
+		{
+			// The chip is added after cleaning dropped everything, so the
+			// call still succeeds instead of reporting no usable replies.
+			name:    "chip survives an all-dropped answer",
+			replies: []remoteSuggestion{{Label: "q", Text: "should I merge?"}},
+			want:    []remoteSuggestion{chip},
+		},
+		{
+			// sess.Prompt reaches the rule: just after /pr-loop no chip leads.
+			name:    "no chip right after /pr-loop",
+			replies: []remoteSuggestion{merge},
+			prompt:  "/pr-loop",
+			want:    []remoteSuggestion{merge},
+		},
+		{
+			name:    "review still converted after /pr-loop",
+			replies: []remoteSuggestion{{Label: "r", Text: "review the PR"}, merge},
+			prompt:  "/pr-loop",
+			want:    []remoteSuggestion{chip, merge},
+		},
+		{
+			// The dialog flag reaches the rule: a dialog gets keys only,
+			// never the typed chip, even with a draft PR on screen.
+			name:    "dialog keeps keys only despite a draft",
+			replies: []remoteSuggestion{{Label: "yes", Key: "1"}},
+			state:   "Asking",
+			want:    []remoteSuggestion{{Label: "yes", Key: "1"}},
+		},
+		{
+			// fixed reaches the rule: /pr-loop already among the fixed
+			// replies means no chip is added and the review is kept as is.
+			name:    "fixed /pr-loop leaves the review alone",
+			replies: []remoteSuggestion{{Label: "r", Text: "review the PR"}},
+			fixed:   []string{"/pr-loop"},
+			want:    []remoteSuggestion{{Label: "r", Text: "review the PR"}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeMessagesAPI(t, 200, webSuggestResponse("tool_use", webSuggestToolName, suggestReplies(tc.replies...)))
+			state := tc.state
+			if state == "" {
+				state = "Idle"
+			}
+			sess := waitingSession(state)
+			sess.Prompt = tc.prompt
+			screen := tc.screen
+			if screen == "" {
+				screen = draftScreen
+			}
+			got, err := api.summarizer().SuggestWebReplies(context.Background(), sess, screen, tc.fixed)
+			if err != nil {
+				t.Fatalf("SuggestWebReplies: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %+v\nwant %+v", got, tc.want)
+			}
+		})
+	}
+}

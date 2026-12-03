@@ -489,6 +489,19 @@ For each waiting session it shows:
   successful call per screen: a multi-question dialog drafts again after each
   number key or Enter you press, and a failed call retries after a back-off,
   and the next session in the queue is drafted while you read this one.
+  When the screen shows a draft PR, `/pr-loop` leads the replies (not in a
+  dialog, not when a quick reply already is `/pr-loop`, and not while the
+  last prompt sent was `/pr-loop`). A suggestion that asks for a review of
+  code or a PR ("review the PR", not a passing mention like "skip the
+  review") is offered as `/pr-loop` instead, with the same dialog and
+  quick-reply exceptions; a review whose text mentions anywhere a plan,
+  spec, design, doc(s), document, proposal, wording, copy, readme, log(s),
+  output, error(s), trace(s), result(s) or a screenshot is left as written
+  ("error handling" does not count as a mention of errors). The glasses apply the same draft and review rules, but always
+  offer a bare `/pr-loop` and, having no last prompt to check, may offer it
+  again right after a run. Their safety filter runs first, so a slash-form
+  review (`/code-review`) or a `/pr-loop 3` from the model is dropped, not
+  converted; only a bare `/pr-loop` gets through.
 - **Quick replies**, the canned answers in `web.replies` (default
   `yes, go ahead`, `continue`, `commit and push`), shown when the session is
   waiting at its prompt (not on an open question or a busy session). Long-press one to edit it
@@ -513,6 +526,22 @@ For each waiting session it shows:
   when nothing else is waiting. Defer sets the lobby's `d` mark (free text only: it never links to
   another session, and clearing it doesn't message the session), so a session you
   defer leaves both queues.
+
+Tap **＋** to start a new session. The picker lists the projects under
+`launch.project_dirs`: each root's directories, and one level further down
+for a directory that isn't a git checkout itself (an org folder). Filter by
+typing; Enter starts the top match. Text that isn't a listed project's
+name (ignoring case) can also be started as-is (its Start row comes after any
+matches), and resolves the way `claudemux <query>` does on the command line (a
+claudemux command such as `setup` or `version` is refused). A root the picker
+can't read is named there. The session is built with `claudemux -n -d`,
+exactly as the lobby's new-session prompt builds it, and the remote switches
+to it as soon as the fleet lists it. If you have a reply half-typed, it waits
+until the composer is empty; opening another session or tapping **Back to
+queue** cancels the switch. After 30 seconds it stops waiting and tells you
+to find the session under **☰**. A launch that times out is reported as
+possibly started (check the list), not as failed. The status page
+links to the picker (**＋ New session**) when `web.control` is on.
 
 Every reply carries the waiting spell it was meant for. If the session has
 moved on by the time the request arrives (someone answered it at the desk,

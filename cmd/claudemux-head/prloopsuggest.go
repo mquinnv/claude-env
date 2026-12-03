@@ -8,9 +8,11 @@ import (
 // /pr-loop is the team's review command: it reviews the PR, fixes what the
 // review finds, repeats until clean and then marks a draft ready. So the
 // suggesters (the phone's webremotesuggest.go and the glasses'
-// remotesuggest.go) offer it in two cases, whatever the model says (except
-// in a dialog, when a quick reply already is /pr-loop, or, on the phone
-// only, right after a /pr-loop run):
+// remotesuggest.go) offer it in two cases, whatever the model says. On the
+// phone neither applies in a dialog or when a quick reply already is
+// /pr-loop, and the draft lead (not the review conversion) is also skipped
+// right after a /pr-loop run. The glasses have none of these guards (see
+// applyPRLoop).
 //
 //   - the screen shows a draft PR: the next step for a draft is /pr-loop, so
 //     it leads the replies;
@@ -26,14 +28,20 @@ const prLoopLabel = "pr-loop"
 var (
 	// draftPRRE matches a draft PR on screen: "draft PR", "draft pull
 	// request", "PR #12 (draft)", "PR #5 as a draft", "gh pr create
-	// --draft", GitHub's "isDraft": true. "Draft" alone is not enough: the
-	// remote's own word for a half-typed prompt is draft too.
-	draftPRRE = regexp.MustCompile(`(?i)\bdraft\s+(pr|pull\s+request)s?\b|\b(pr|pull\s+request)\b[^\n]{0,40}\(draft\)|\b(pr|pull\s+request)\b[^\n]{0,40}\bas\s+a\s+draft\b|gh\s+pr\s+(create|new)\b[^\n]*--draft\b|"isdraft"\s*:\s*true`)
+	// --draft", "gh pr ready N --undo" (which turns a PR back into a draft),
+	// GitHub's "isDraft": true. "Draft" alone is not enough: the remote's own
+	// word for a half-typed prompt is draft too.
+	draftPRRE = regexp.MustCompile(`(?i)\bdraft\s+(pr|pull\s+request)s?\b|\b(pr|pull\s+request)\b[^\n]{0,40}\(draft\)|\b(pr|pull\s+request)\b[^\n]{0,40}\bas\s+a\s+draft\b|gh\s+pr\s+(create|new)\b[^\n]*--draft\b|gh\s+pr\s+ready\b[^\n]*--undo\b|"isdraft"\s*:\s*true`)
+	// draftOfferRE marks a draft mention that is not a draft PR yet: an
+	// offer, plan or negation earlier on the same line ("Want me to open a
+	// draft PR?", "I haven't opened a draft PR yet").
+	draftOfferRE = regexp.MustCompile(`(?i)\b(want\s+me\s+to|shall\s+i|should\s+i|i\s+can|i['’]ll|i\s+will|let\s+me|haven['’]t|have\s+not|not\s+yet|going\s+to)\b`)
 	// prReadyRE spots a screen that says the PR has already left draft:
 	// /pr-loop's own ending ("Marked PR #42 ready for review"), gh's
-	// `is marked as "ready for review"`, or `gh pr ready`. Only completed
-	// transitions count: advice such as "I'll mark it ready for review once
-	// CI passes" leaves the draft standing.
+	// `is marked as "ready for review"`, or `gh pr ready` (a line that also
+	// has --undo is discarded by screenShowsDraftPR). Mostly completed
+	// transitions: "mark it ready" (future, active) does not match; a
+	// passive "once it's marked ready" would.
 	prReadyRE = regexp.MustCompile(`(?i)\b(marked|is\s+now)\b[^\n]{0,40}\bready for review\b|\bnow\s+ready for review\b|gh\s+pr\s+ready\b`)
 	// reviewRE matches a reply that asks for a review: an imperative at the
 	// start ("review the PR", "please re-review", "run a code review",
@@ -43,20 +51,46 @@ var (
 	reviewRE = regexp.MustCompile(`(?i)^\s*(?:(?:please|now|then)[,\s]+)?(?:(?:re-?)?review\b|(?:run|do|request|get|start)\s+(?:a\s+|another\s+)?(?:full\s+|code\s+|pr\s+)?review\b)|^\s*/(code-review|review|ultrareview|review-pr|pr-review-toolkit:review-pr)\b`)
 	// prLoopArgRE is the one /pr-loop argument the phone keeps: a PR number.
 	prLoopArgRE = regexp.MustCompile(`^#?([0-9]+)$`)
-	// docReviewRE marks a review that is not of code: those keep their text.
-	docReviewRE = regexp.MustCompile(`(?i)\b(plan|spec|design|doc|docs|document|proposal|wording|copy|readme)\b`)
+	// docReviewRE marks a review that is not a code or PR review (a plan or
+	// doc, or logs, output or errors): those keep their text.
+	docReviewRE = regexp.MustCompile(`(?i)\b(plan|spec|design|doc|docs|document|proposal|wording|copy|readme|log|logs|output|error|errors|trace|traces|result|results|screenshot)\b`)
 )
 
 // screenShowsDraftPR reports whether text shows a draft PR that has not
-// since been marked ready. Only the last draft mention counts: a ready mark
-// after it means the draft is gone.
+// since been marked ready. A draft mention on a line that ends in "?" or has
+// an offer or negation before it (draftOfferRE) does not count. Only the last
+// counted mention matters: a ready mark after it means the draft is gone,
+// unless that mark's line has --undo.
 func screenShowsDraftPR(text string) bool {
-	locs := draftPRRE.FindAllStringIndex(text, -1)
-	if len(locs) == 0 {
+	last := -1
+	for _, loc := range draftPRRE.FindAllStringIndex(text, -1) {
+		start, end := lineBounds(text, loc[0])
+		if strings.HasSuffix(strings.TrimSpace(text[start:end]), "?") || draftOfferRE.MatchString(text[start:loc[0]]) {
+			continue
+		}
+		last = loc[1]
+	}
+	if last < 0 {
 		return false
 	}
-	last := locs[len(locs)-1][1]
-	return !prReadyRE.MatchString(text[last:])
+	for _, loc := range prReadyRE.FindAllStringIndex(text[last:], -1) {
+		start, end := lineBounds(text, last+loc[0])
+		if !strings.Contains(text[start:end], "--undo") {
+			return false
+		}
+	}
+	return true
+}
+
+// lineBounds returns the start and end offsets of the line of text that
+// holds offset i.
+func lineBounds(text string, i int) (int, int) {
+	start := strings.LastIndexByte(text[:i], '\n') + 1
+	end := strings.IndexByte(text[i:], '\n')
+	if end < 0 {
+		return start, len(text)
+	}
+	return start, i + end
 }
 
 // isPRLoop reports whether text already is /pr-loop (with or without
@@ -149,7 +183,9 @@ func webApplyPRLoop(items []remoteSuggestion, dialog bool, screen, lastPrompt st
 // plain-string replies (screen is the session's last message), capped at
 // max. Unlike webApplyPRLoop it has no last prompt, so it does not skip
 // right after a /pr-loop run, and no dialog or quick-reply guard (the
-// glasses have neither).
+// glasses have neither). The glasses' safety filter (unsafeSuggestion) runs
+// first, so a model's "/code-review" or "/pr-loop N" is dropped there, not
+// converted here.
 func applyPRLoop(items []string, screen string, max int) []string {
 	var out []string
 	have := false

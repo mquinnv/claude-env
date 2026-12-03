@@ -880,11 +880,20 @@ func TestSuggestWebRepliesPRLoop(t *testing.T) {
 		name    string
 		replies []remoteSuggestion
 		prompt  string
+		screen  string // empty means draftScreen
 		want    []remoteSuggestion
 	}{
 		{
-			name:    "review becomes the leading chip",
+			// The draft PR makes the chip lead; the review folds into it.
+			name:    "draft chip leads, review folds into it",
 			replies: []remoteSuggestion{{Label: "r", Text: "review the PR"}, merge},
+			want:    []remoteSuggestion{chip, merge},
+		},
+		{
+			// No draft on screen: the review reply is converted in place.
+			name:    "review converted in place without a draft",
+			replies: []remoteSuggestion{{Label: "r", Text: "review the PR"}, merge},
+			screen:  "● All tests pass\n",
 			want:    []remoteSuggestion{chip, merge},
 		},
 		{
@@ -913,7 +922,11 @@ func TestSuggestWebRepliesPRLoop(t *testing.T) {
 			api := newFakeMessagesAPI(t, 200, webSuggestResponse("tool_use", webSuggestToolName, suggestReplies(tc.replies...)))
 			sess := waitingSession("Idle")
 			sess.Prompt = tc.prompt
-			got, err := api.summarizer().SuggestWebReplies(context.Background(), sess, draftScreen, nil)
+			screen := tc.screen
+			if screen == "" {
+				screen = draftScreen
+			}
+			got, err := api.summarizer().SuggestWebReplies(context.Background(), sess, screen, nil)
 			if err != nil {
 				t.Fatalf("SuggestWebReplies: %v", err)
 			}

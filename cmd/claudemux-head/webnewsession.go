@@ -17,10 +17,9 @@ import (
 // The phone remote's New button: GET /api/remote/projects lists what the
 // picker offers, POST /api/remote/new launches one. Both sit behind the
 // remote's bearer token like every other /api/remote route (webremote.go
-// register), and
-// the launch goes through the same `claudemux -n -d` the lobby's new-session
-// prompt uses (launchSession), so a session started from the phone is built
-// exactly like one started at the desk.
+// register), and the launch goes through the same `claudemux -n -d` the
+// lobby's new-session prompt uses (launchSession), so a session started from
+// the phone is built exactly like one started at the desk.
 
 // remoteProject is one picker entry.
 type remoteProject struct {
@@ -33,10 +32,14 @@ type remoteProject struct {
 
 // remoteProjectsView is the projects response. Roots and each project's
 // Group are tildePath display labels; a project's Path is the identifier
-// the page sends back as dir.
+// the page sends back as dir. Projects is never nil, and is ordered so each
+// Group is one contiguous run (the page relies on that to draw one heading
+// per group). RootErrors names each root that exists but couldn't be read,
+// so the page can say why a root shows nothing.
 type remoteProjectsView struct {
-	Roots    []string        `json:"roots"`
-	Projects []remoteProject `json:"projects"`
+	Roots      []string        `json:"roots"`
+	Projects   []remoteProject `json:"projects"`
+	RootErrors []string        `json:"root_errors,omitempty"`
 }
 
 // newSessionQueryRunes bounds a free-text launch query: a project name or a
@@ -49,8 +52,9 @@ const newSessionQueryRunes = 256
 // so its own children are listed too, and it is still offered itself, since
 // a grouping directory may be where someone wants a session. Hidden
 // directories are skipped, as findProject skips them. A path reachable from
-// two roots (~/Projects and ~/Projects/beejax) is listed once, under the
-// first root in config order that reaches it.
+// two roots (~/Projects and ~/Projects/beejax) is listed once, by the first
+// root in config order that reaches it (a nested root's projects then sit in
+// the outer root's org group, which carries the same label).
 func listRemoteProjects(roots []string) []remoteProject {
 	seen := map[string]bool{}
 	var out []remoteProject
@@ -108,10 +112,12 @@ func projectChildDirs(dir string) []string {
 }
 
 // isGitCheckout reports whether dir holds a .git (a directory for a clone, a
-// file for a linked worktree).
+// file for a linked worktree). Any Stat error other than not-exist counts as
+// a checkout: a .git we can't stat (EACCES, say) is still a checkout, and
+// treating it as an org would list its subdirectories as projects.
 func isGitCheckout(dir string) bool {
 	_, err := os.Stat(filepath.Join(dir, ".git"))
-	return err == nil
+	return err == nil || !errors.Is(err, fs.ErrNotExist)
 }
 
 // tildePath shortens a path under the home directory to ~/..., for labels.
@@ -131,12 +137,21 @@ func tildePath(p string) string {
 
 func (r *webRemote) handleProjects(w http.ResponseWriter, req *http.Request) {
 	// listRemoteProjects skips an unreadable root silently (a configured
-	// root that doesn't exist yet is normal); anything else is worth a log
-	// line, or one broken root on a long-running server leaves no hint.
+	// root that doesn't exist yet is normal); anything else is logged and
+	// reported to the page, or one broken root leaves only "No projects
+	// found" on the phone and no hint on a long-running server.
+	var rootErrors []string
 	for _, d := range r.projectDirs {
-		if _, err := os.ReadDir(d); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			teardownLogf("remote: can't list project root %s: %v", d, err)
+		_, err := os.ReadDir(d)
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			continue
 		}
+		teardownLogf("remote: can't list project root %s: %v", d, err)
+		reason := "unreadable"
+		if errors.Is(err, fs.ErrPermission) {
+			reason = "permission denied"
+		}
+		rootErrors = append(rootErrors, tildePath(d)+": "+reason)
 	}
 	projects := listRemoteProjects(r.projectDirs)
 	if projects == nil {
@@ -146,11 +161,14 @@ func (r *webRemote) handleProjects(w http.ResponseWriter, req *http.Request) {
 	for _, d := range r.projectDirs {
 		roots = append(roots, tildePath(d))
 	}
-	remoteJSON(w, remoteProjectsView{Roots: roots, Projects: projects})
+	remoteJSON(w, remoteProjectsView{Roots: roots, Projects: projects, RootErrors: rootErrors})
 }
 
 // newSessionRequest is handleNew's body: exactly one of Dir, a path the
-// picker listed, or Query, free text the launcher resolves.
+// picker listed, or Query, free text the launcher resolves. Dir is checked
+// against the listing so a picker tap starts only what was offered; Query is
+// unrestricted, as on the command line (a path or name the launcher
+// resolves), behind the same token.
 type newSessionRequest struct {
 	Dir   string `json:"dir"`
 	Query string `json:"query"`
@@ -158,11 +176,16 @@ type newSessionRequest struct {
 
 // launcherOnlySubcommands are first arguments the launcher (bin/claudemux)
 // dispatches itself before resolving a directory, on top of claudemux-head's
-// knownSubcommands, which it hands to the head.
+// knownSubcommands, which it either passes to the head (version, config,
+// project, hook) or refuses as internal. Either way the query is never
+// resolved as a project.
 var launcherOnlySubcommands = []string{"switch", "setup"}
 
 // isLauncherSubcommand reports whether q, as the launcher's first argument,
-// would be run as a command rather than resolved as a project.
+// would be taken as a command rather than resolved as a project. It matches
+// case-insensitively while the launcher matches exactly: a deliberate
+// over-refusal ("Setup" would be a project lookup at the desk but is refused
+// here, erring safe).
 func isLauncherSubcommand(q string) bool {
 	for _, list := range [][]string{launcherOnlySubcommands, knownSubcommands} {
 		for _, sub := range list {
@@ -207,7 +230,8 @@ func (b newSessionRequest) target(r *webRemote) (target string, status int, code
 // picker offered. query goes through the launcher's own resolution, behind
 // `--`, so it can never be read as a flag; a query that is exactly a
 // launcher subcommand (switch, setup, or one of knownSubcommands) is
-// refused, because the launcher would run that command instead.
+// refused, because the launcher would take it as a command (running it, or
+// refusing it as internal) rather than resolve a project.
 func (r *webRemote) handleNew(w http.ResponseWriter, req *http.Request) {
 	var body newSessionRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&body); err != nil {
@@ -226,8 +250,9 @@ func (r *webRemote) handleNew(w http.ResponseWriter, req *http.Request) {
 	}
 	// This serializes the remote's own launches: a concurrent request gets
 	// 409 busy rather than queueing behind the first. It does not coordinate
-	// with the lobby's new-session prompt; the page's newBusy guard covers
-	// the sequential double tap.
+	// with the lobby's new-session prompt. The page's newBusy flag stops one
+	// page sending a second launch while the first is in flight; this lock
+	// covers launches from other pages or devices.
 	if !r.launchMu.TryLock() {
 		remoteError(w, http.StatusConflict, "busy", "a session is already starting")
 		return
@@ -245,6 +270,14 @@ func (r *webRemote) handleNew(w http.ResponseWriter, req *http.Request) {
 	defer cancel()
 	name, err := r.launch(ctx, target)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			// Not a refusal: the launcher may have got far enough to
+			// start a session, so the page must not invite a retry
+			// that would start a second one.
+			teardownLogf("remote: new session for %q timed out after %s: %v", target, swLaunchTimeout, err)
+			remoteError(w, http.StatusGatewayTimeout, "launch_timeout", "the launch timed out; a session may still have started, check the list")
+			return
+		}
 		teardownLogf("remote: new session for %q failed: %v", target, err)
 		remoteError(w, http.StatusBadGateway, "launch", "couldn't start the session: "+truncateRunes(err.Error(), 200))
 		return

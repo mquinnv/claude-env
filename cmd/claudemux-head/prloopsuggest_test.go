@@ -24,6 +24,15 @@ func TestScreenShowsDraftPR(t *testing.T) {
 		{"Opened draft PR #7\n$ gh pr ready 7", false},
 		{"The prompt holds a draft", false},
 		{"Opened PR #42", false},
+		// An offer or a negation is not a draft PR on screen.
+		{"Want me to open a draft PR?", false},
+		{"Shall I open a draft PR for this", false},
+		{"I haven't opened a draft PR yet", false},
+		// gh pr ready --undo turns a PR back into a draft.
+		{"Opened draft PR #7\n$ gh pr ready 7 --undo", true},
+		{"Opened PR #7\n$ gh pr ready 7 --undo", true},
+		// A later draft after an earlier PR was marked ready still shows.
+		{"Marked PR #7 ready for review\n...\nOpened draft PR #8", true},
 	} {
 		if got := screenShowsDraftPR(tc.screen); got != tc.want {
 			t.Errorf("%q: got %v, want %v", tc.screen, got, tc.want)
@@ -54,6 +63,14 @@ func TestSuggestsCodeReview(t *testing.T) {
 		{"merge after review", false},
 		{"address the review comments", false},
 		{"reply to review feedback", false},
+		// Reviewing something that is not code or a PR.
+		{"review the logs", false},
+		{"review the test output", false},
+		{"review the error", false},
+		// Review commands and a bare re-review are.
+		{"/review", true},
+		{"/pr-review-toolkit:review-pr", true},
+		{"then re-review", true},
 	} {
 		if got := suggestsCodeReview(tc.text); got != tc.want {
 			t.Errorf("%q: got %v, want %v", tc.text, got, tc.want)
@@ -116,6 +133,28 @@ func TestWebApplyPRLoop(t *testing.T) {
 	forced := remoteSuggestion{Label: "loop", Text: "/pr-loop 7 --force"}
 	if got := webApplyPRLoop([]remoteSuggestion{forced}, false, "Opened PR #7", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{chip}) {
 		t.Errorf("own with extra args: got %v", got)
+	}
+	// The number must match a whole PR number on screen, not a prefix or a
+	// suffix of one, and a leading zero is not the same argument.
+	if got := webApplyPRLoop([]remoteSuggestion{own}, false, "Opened PR #70", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{chip}) {
+		t.Errorf("own 7, screen #70: got %v", got)
+	}
+	if got := webApplyPRLoop([]remoteSuggestion{own}, false, "Opened PR #17", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{chip}) {
+		t.Errorf("own 7, screen #17: got %v", got)
+	}
+	zeroOwn := remoteSuggestion{Label: "loop", Text: "/pr-loop 07"}
+	if got := webApplyPRLoop([]remoteSuggestion{zeroOwn}, false, "Opened PR #7", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{chip}) {
+		t.Errorf("own 07, screen #7: got %v", got)
+	}
+	// On a draft the chip leads and the model's own /pr-loop is dropped,
+	// not shown twice.
+	if got := webApplyPRLoop([]remoteSuggestion{own}, false, "Opened draft PR #7", "", nil); !reflect.DeepEqual(got, []remoteSuggestion{chip}) {
+		t.Errorf("own on draft: got %v", got)
+	}
+	// A key-only item outside a dialog passes through untouched.
+	keyOnly := []remoteSuggestion{{Label: "yes", Key: "1"}}
+	if got := webApplyPRLoop(keyOnly, false, "all done", "", nil); !reflect.DeepEqual(got, keyOnly) {
+		t.Errorf("key-only item: got %v", got)
 	}
 }
 

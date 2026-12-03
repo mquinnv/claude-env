@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -150,6 +152,7 @@ fail) printf 'a\nwhy it failed\n' >&2; exit 1 ;;
 failquiet) exit 1 ;;
 empty) exit 0 ;;
 sleep) exec sleep 5 ;;
+sleepnoisy) printf 'starting\n' >&2; exec sleep 5 ;;
 *) printf 'noise\nsess-name\n' ;;
 esac
 `
@@ -205,6 +208,49 @@ func TestLaunchSessionErrors(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("deadline: took %v", d)
+	}
+}
+
+func TestLaunchSessionDeadlineAndCancelWording(t *testing.T) {
+	fakeLauncher(t)
+	t.Setenv("FAKE_CLAUDEMUX_MODE", "sleepnoisy")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := launchSession(ctx, "x")
+	if err == nil {
+		t.Fatal("deadline: no error")
+	}
+	for _, want := range []string{"timed out", "a session may still have started"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("deadline: err = %q, want it to contain %q", err, want)
+		}
+	}
+	if !strings.HasSuffix(err.Error(), " (starting)") {
+		t.Errorf("deadline: err = %q, want it to end with the launcher's last stderr line", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("deadline: err = %v does not wrap context.DeadlineExceeded", err)
+	}
+
+	cctx, ccancel := context.WithCancel(context.Background())
+	defer ccancel()
+	timer := time.AfterFunc(200*time.Millisecond, ccancel)
+	defer timer.Stop()
+	_, err = launchSession(cctx, "x")
+	if err == nil {
+		t.Fatal("cancel: no error")
+	}
+	for _, want := range []string{"cancelled", "a session may still have started"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("cancel: err = %q, want it to contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "timed out") {
+		t.Errorf("cancel: err = %q says timed out", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("cancel: err = %v does not wrap context.Canceled", err)
 	}
 }
 
@@ -317,6 +363,184 @@ func TestRemoteNewSession(t *testing.T) {
 	want := []string{alpha, "claudemux", maxQuery, "boom", "after"}
 	if !reflect.DeepEqual(*launched, want) {
 		t.Errorf("launched %v, want %v", *launched, want)
+	}
+
+	// A launch failure carries the launcher's reason through to the page.
+	rec = remoteDo(t, h, http.MethodPost, "/api/remote/new", testRemoteToken, map[string]string{"query": "boom"})
+	var e remoteErrorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil {
+		t.Fatalf("boom: %v in %s", err, rec.Body)
+	}
+	if rec.Code != http.StatusBadGateway || e.Code != "launch" ||
+		!strings.Contains(e.Message, "couldn't start the session") || !strings.Contains(e.Message, "no project matches boom") {
+		t.Errorf("boom: got %d %+v", rec.Code, e)
+	}
+}
+
+func TestRemoteNewSessionLaunchTimeout(t *testing.T) {
+	r, h, _ := newSessionRemote(t)
+	r.launch = func(ctx context.Context, q string) (string, error) {
+		return "", fmt.Errorf("claudemux -d timed out: %w", context.DeadlineExceeded)
+	}
+	rec := remoteDo(t, h, http.MethodPost, "/api/remote/new", testRemoteToken, map[string]string{"query": "x"})
+	if rec.Code != http.StatusGatewayTimeout || remoteCode(t, rec) != "launch_timeout" {
+		t.Errorf("got %d %s, want 504 launch_timeout", rec.Code, rec.Body)
+	}
+}
+
+// The launch must not be cancelled when the phone drops the request: it
+// runs on a context detached from the request's, with its own deadline.
+func TestRemoteNewSessionOutlivesRequest(t *testing.T) {
+	r, h, _ := newSessionRemote(t)
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+
+	started := make(chan struct{})
+	type seen struct {
+		err      error
+		deadline time.Time
+		ok       bool
+	}
+	got := make(chan seen, 1)
+	r.launch = func(ctx context.Context, q string) (string, error) {
+		close(started)
+		<-reqCtx.Done()
+		dl, ok := ctx.Deadline()
+		got <- seen{ctx.Err(), dl, ok}
+		return "new-sess", nil
+	}
+
+	body := `{"dir":"` + filepath.Join(r.projectDirs[0], "alpha") + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/remote/new", strings.NewReader(body)).WithContext(reqCtx)
+	req.RemoteAddr = "127.0.0.1:5555"
+	req.Host = "localhost:7474"
+	req.Header.Set("Authorization", "Bearer "+testRemoteToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(rec, req)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("launch never started")
+	}
+	cancelReq()
+	var s seen
+	select {
+	case s = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("launch never returned")
+	}
+	<-done
+	if s.err != nil {
+		t.Errorf("launch ctx err = %v after the request was cancelled, want nil", s.err)
+	}
+	if !s.ok {
+		t.Error("launch ctx has no deadline")
+	} else if limit := time.Now().Add(swLaunchTimeout); s.deadline.After(limit) {
+		t.Errorf("launch deadline %v is later than now+swLaunchTimeout %v", s.deadline, limit)
+	}
+}
+
+// The server's WriteTimeout is shorter than a launch; handleNew extends the
+// write deadline for its own response, so a slow launch still gets its
+// answer back. Without the extension the 400ms launch outlasts the 100ms
+// WriteTimeout and the server's write fails, so the client gets no response.
+func TestRemoteNewSessionExtendsWriteDeadline(t *testing.T) {
+	r, h, _ := newSessionRemote(t)
+	r.launch = func(ctx context.Context, q string) (string, error) {
+		time.Sleep(400 * time.Millisecond)
+		return "new-sess", nil
+	}
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.WriteTimeout = 100 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	// The server listens on 127.0.0.1, so the guard sees a loopback
+	// RemoteAddr and an IP-literal Host, both allowed.
+	body := `{"dir":"` + filepath.Join(r.projectDirs[0], "alpha") + `"}`
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/remote/new", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testRemoteToken)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v (was the write deadline extended?)", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %d %s", resp.StatusCode, raw)
+	}
+	var out struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || out.Name != "new-sess" {
+		t.Errorf("body = %s (%v), want name new-sess", raw, err)
+	}
+}
+
+func TestRemoteProjectsRootErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permissions")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	r, h, _ := newSessionRemote(t)
+	locked := t.TempDir()
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	r.projectDirs = append(r.projectDirs, locked)
+
+	rec := remoteDo(t, h, http.MethodGet, "/api/remote/projects", testRemoteToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	var v struct {
+		RootErrors []string        `json:"root_errors"`
+		Projects   []remoteProject `json:"projects"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{tildePath(locked) + ": permission denied"}; !reflect.DeepEqual(v.RootErrors, want) {
+		t.Errorf("root_errors = %q, want %q", v.RootErrors, want)
+	}
+	if len(v.Projects) == 0 {
+		t.Error("the readable root's projects are missing")
+	}
+
+	// With every root readable, root_errors is left out.
+	r.projectDirs = r.projectDirs[:1]
+	rec = remoteDo(t, h, http.MethodGet, "/api/remote/projects", testRemoteToken, nil)
+	if strings.Contains(rec.Body.String(), "root_errors") {
+		t.Errorf("no failing roots: body %s mentions root_errors", rec.Body)
+	}
+}
+
+func TestRemoteProjectsNoRoots(t *testing.T) {
+	r, h, _ := newSessionRemote(t)
+	r.projectDirs = nil
+	rec := remoteDo(t, h, http.MethodGet, "/api/remote/projects", testRemoteToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"projects":[]`) {
+		t.Errorf(`body = %s, want "projects":[]`, rec.Body)
 	}
 }
 

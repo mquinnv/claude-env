@@ -1048,11 +1048,15 @@ const NEW_TIMEOUT_MS = 40000;
 // denied"), shown at the top so an empty list isn't mistaken for no projects.
 // newLoadSeq drops a projects response that a later request superseded
 // (openNewSheet and the unknown_dir reload can overlap).
-let newProjects = null, newRoots = [], newRootErrors = [], newBusy = false, newLoadError = '', newLoadSeq = 0;
+// newBusy holds the label of the launch in flight ('' when idle), so a
+// second tap says what it's waiting on instead of doing nothing.
+// newKeepFilter keeps the typed text for the next open after a failed launch.
+let newProjects = null, newRoots = [], newRootErrors = [], newBusy = '', newLoadError = '', newLoadSeq = 0, newKeepFilter = false;
 function closeNewSheet() { $('newSheet').classList.add('hidden'); }
 // The sheet covers the whole page, so a failure that renders setup or an
-// error page underneath must close it to be seen. A refused or missing
-// token also re-arms the picker to reopen once a token is entered.
+// error page underneath must close it to be seen. A refused token (401) or
+// a lobby that isn't set up for the remote (503 setup) re-arms the picker to
+// reopen once a token is entered in setup.
 function closeNewSheetFor(e) {
   closeNewSheet();
   if (e.code === 'token' || e.code === 'setup') wantNewSheet = true;
@@ -1071,7 +1075,7 @@ async function loadProjects() {
     newLoadError = e.message || 'request failed';
     // Offline keeps the sheet open with its note (a typed name can still
     // be tried once the lobby is back); other global failures close it.
-    if (e.code !== 'gone' && e.code !== 'offline' && isGlobalFailure(e)) closeNewSheetFor(e);
+    if (e.code !== 'offline' && isGlobalFailure(e)) closeNewSheetFor(e);
     if (!handleWriteFailure(e)) toast('Couldn’t list projects: ' + newLoadError, { err: true });
   }
   renderNewSheet();
@@ -1082,7 +1086,8 @@ function openPendingNewSheet() {
   openNewSheet();
 }
 function openNewSheet() {
-  $('newFilter').value = '';
+  if (!newKeepFilter) $('newFilter').value = '';
+  newKeepFilter = false;
   $('newSheet').classList.remove('hidden');
   return loadProjects();
 }
@@ -1098,7 +1103,14 @@ function pickRow(title, sub, go, onPick) {
 function renderNewSheet() {
   const list = $('newList'); list.textContent = '';
   const q = $('newFilter').value.trim();
-  if (newProjects === null) { list.append(el('div', 'note', 'Loading projects…')); return; }
+  const startFree = r => startNew({ query: q }, q, r);
+  const freeSub = 'resolved like `claudemux ' + q + '`';
+  // While the list loads, a typed name can still be started (Enter clicks it).
+  if (newProjects === null) {
+    if (q) list.append(pickRow('Start “' + q + '”', freeSub, 'Start', startFree));
+    list.append(el('div', 'note', 'Loading projects…'));
+    return;
+  }
   const ql = q.toLowerCase();
   const hits = newProjects.filter(p => !ql || p.name.toLowerCase().includes(ql) || p.group.toLowerCase().includes(ql));
   // Exact name matches first, then prefix, then the rest — roughly the
@@ -1108,7 +1120,7 @@ function renderNewSheet() {
   // The free-text row goes after any matches, so Enter (which clicks the
   // first row) takes the top match; with no matches it is the first row.
   const freeRow = q && !hits.some(p => p.name.toLowerCase() === ql)
-    ? pickRow('Start “' + q + '”', 'resolved like `claudemux ' + q + '`', 'Start', r => startNew({ query: q }, q, r))
+    ? pickRow('Start “' + q + '”', freeSub, 'Start', startFree)
     : null;
   if (freeRow && !hits.length) list.append(freeRow);
   newRootErrors.forEach(msg => list.append(el('div', 'note bad', 'Couldn’t read ' + msg)));
@@ -1133,8 +1145,8 @@ function renderNewSheet() {
   if (!hits.length && !q) list.append(el('div', 'note', 'No projects.'));
 }
 async function startNew(body, label, row) {
-  if (newBusy) return;
-  newBusy = true; row.classList.add('pick-busy');
+  if (newBusy) { toast('Already starting ' + newBusy + '…', { duration: 2000 }); return; }
+  newBusy = label; row.classList.add('pick-busy');
   const go = row.querySelector('.row-go'); if (go) go.textContent = 'Starting…';
   try {
     const res = await api('/api/remote/new', body, NEW_TIMEOUT_MS);
@@ -1163,12 +1175,13 @@ async function startNew(body, label, row) {
         // refresh it (keeping the filter) so the stale row goes away.
         if (e.code === 'unknown_dir') loadProjects();
         // A failed launch may still have left a session behind (the server
-        // says to check the list): refresh it, keeping the sheet open.
-        if (e.code === 'launch') pollQueue();
+        // says to check the list): close the sheet so the list is in view
+        // (keeping the typed text for the next open) and refresh it.
+        if (e.code === 'launch') { newKeepFilter = true; closeNewSheet(); pollQueue(); }
       }
     }
   } finally {
-    newBusy = false; row.classList.remove('pick-busy');
+    newBusy = ''; row.classList.remove('pick-busy');
     if (go) go.textContent = 'Start';
   }
 }

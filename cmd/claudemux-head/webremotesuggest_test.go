@@ -881,6 +881,8 @@ func TestSuggestWebRepliesPRLoop(t *testing.T) {
 		replies []remoteSuggestion
 		prompt  string
 		screen  string // empty means draftScreen
+		state   string // empty means Idle
+		fixed   []string
 		want    []remoteSuggestion
 	}{
 		{
@@ -916,17 +918,37 @@ func TestSuggestWebRepliesPRLoop(t *testing.T) {
 			prompt:  "/pr-loop",
 			want:    []remoteSuggestion{chip, merge},
 		},
+		{
+			// The dialog flag reaches the rule: a dialog gets keys only,
+			// never the typed chip, even with a draft PR on screen.
+			name:    "dialog keeps keys only despite a draft",
+			replies: []remoteSuggestion{{Label: "yes", Key: "1"}},
+			state:   "Asking",
+			want:    []remoteSuggestion{{Label: "yes", Key: "1"}},
+		},
+		{
+			// fixed reaches the rule: /pr-loop already among the fixed
+			// replies means no chip is added and the review is kept as is.
+			name:    "fixed /pr-loop leaves the review alone",
+			replies: []remoteSuggestion{{Label: "r", Text: "review the PR"}},
+			fixed:   []string{"/pr-loop"},
+			want:    []remoteSuggestion{{Label: "r", Text: "review the PR"}},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newFakeMessagesAPI(t, 200, webSuggestResponse("tool_use", webSuggestToolName, suggestReplies(tc.replies...)))
-			sess := waitingSession("Idle")
+			state := tc.state
+			if state == "" {
+				state = "Idle"
+			}
+			sess := waitingSession(state)
 			sess.Prompt = tc.prompt
 			screen := tc.screen
 			if screen == "" {
 				screen = draftScreen
 			}
-			got, err := api.summarizer().SuggestWebReplies(context.Background(), sess, screen, nil)
+			got, err := api.summarizer().SuggestWebReplies(context.Background(), sess, screen, tc.fixed)
 			if err != nil {
 				t.Fatalf("SuggestWebReplies: %v", err)
 			}

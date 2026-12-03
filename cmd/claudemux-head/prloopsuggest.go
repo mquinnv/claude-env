@@ -14,8 +14,8 @@ import (
 //     it leads the replies;
 //   - the model suggested a review of code or a PR: that reply becomes
 //     /pr-loop, since a bare review leaves the fixing and the draft status
-//     to another round trip. A review of a plan, spec or design doc is left
-//     alone: there is no PR for /pr-loop to loop on.
+//     to another round trip. A review that mentions a plan, spec, doc,
+//     logs, output or the like (docReviewRE) is left alone.
 //
 // On the phone neither applies in a dialog or when a quick reply already is
 // /pr-loop, and the draft lead (not the review conversion) is also skipped
@@ -41,8 +41,8 @@ var (
 	// count.
 	draftOfferRE = regexp.MustCompile(`(?i)\b(want\s+me\s+to|shall\s+i|should\s+i|i\s+can|i['’]ll|i\s+will|let\s+me|haven['’]t|have\s+not|not|no|going\s+to)\b`)
 	// clauseBreakRE splits a line into clauses for the offer and "?" checks:
-	// a comma, semicolon, dash, or a full stop that ends a sentence (not the
-	// dots inside a URL or a file name).
+	// a comma, semicolon, em dash, spaced hyphen, or a full stop that ends a
+	// sentence (not the dots inside a URL or a file name).
 	clauseBreakRE = regexp.MustCompile(`[,;—]|\.(\s|$)|\s-\s`)
 	// prReadyRE spots a screen that says the PR has already left draft:
 	// /pr-loop's own ending ("Marked PR #42 ready for review"), gh's
@@ -59,10 +59,11 @@ var (
 	reviewRE = regexp.MustCompile(`(?i)^\s*(?:(?:please|now|then)[,\s]+)?(?:(?:re-?)?review\b|(?:run|do|request|get|start)\s+(?:a\s+|another\s+)?(?:full\s+|code\s+|pr\s+)?review\b)|^\s*/(code-review|review|ultrareview|review-pr|pr-review-toolkit:review-pr)\b`)
 	// prLoopArgRE is the one /pr-loop argument the phone keeps: a PR number.
 	prLoopArgRE = regexp.MustCompile(`^#?([0-9]+)$`)
-	// docReviewRE marks a review that is not a code or PR review (a plan or
-	// doc, or logs, output or errors): those keep their text. "error
-	// handling" is code, so suggestsCodeReview strips it (errorHandlingRE)
-	// before this check.
+	// docReviewRE marks a review that may not be a code or PR review: it
+	// matches any of these words (a plan or doc, logs, output, errors)
+	// anywhere in the reply, not only as the thing reviewed, and such a
+	// review keeps its text. "error handling" is code, so suggestsCodeReview
+	// strips it (errorHandlingRE) before this check.
 	docReviewRE = regexp.MustCompile(`(?i)\b(plan|spec|design|doc|docs|document|proposal|wording|copy|readme|log|logs|output|error|errors|trace|traces|result|results|screenshot)\b`)
 	// errorHandlingRE is "error handling" in a review request: a review of
 	// code, not of an error message.
@@ -75,21 +76,25 @@ var (
 // mention with no clause break (clauseBreakRE) in between, or draftOfferRE
 // between the clause's start and the mention. Text in other clauses of the
 // line ("Opened draft PR #42, want me to run /pr-loop?") does not matter.
-// Only the last counted mention matters: a ready mark after it means the
-// draft is gone, unless that mark's line has --undo.
+// Only the last counted mention matters: a ready mark in its clause (before
+// or after it, as in "Marked draft PR #42 ready for review"), later on its
+// line or on a later line means the draft is gone, unless that mark's line
+// has --undo. A ready mark in an earlier clause ("Marked PR #41 ready for
+// review; opened draft PR #42") is about another PR and does not count.
 func screenShowsDraftPR(text string) bool {
 	last := -1
 	for _, loc := range draftPRRE.FindAllStringIndex(text, -1) {
 		if draftMentionIsOffer(text, loc[0], loc[1]) {
 			continue
 		}
-		last = loc[1]
+		last = loc[0]
 	}
 	if last < 0 {
 		return false
 	}
-	for _, loc := range prReadyRE.FindAllStringIndex(text[last:], -1) {
-		start, end := lineBounds(text, last+loc[0])
+	from := clauseStart(text, last)
+	for _, loc := range prReadyRE.FindAllStringIndex(text[from:], -1) {
+		start, end := lineBounds(text, from+loc[0])
 		if !strings.Contains(text[start:end], "--undo") {
 			return false
 		}
@@ -101,17 +106,24 @@ func screenShowsDraftPR(text string) bool {
 // question, offer or negation rather than a draft PR on screen (see
 // screenShowsDraftPR).
 func draftMentionIsOffer(text string, from, to int) bool {
-	start, end := lineBounds(text, from)
-	before := text[start:from]
-	if breaks := clauseBreakRE.FindAllStringIndex(before, -1); len(breaks) > 0 {
-		before = before[breaks[len(breaks)-1][1]:]
-	}
-	if draftOfferRE.MatchString(before) {
+	if draftOfferRE.MatchString(text[clauseStart(text, from):from]) {
 		return true
 	}
+	_, end := lineBounds(text, from)
 	after := text[to:end]
 	q := strings.IndexByte(after, '?')
 	return q >= 0 && !clauseBreakRE.MatchString(after[:q])
+}
+
+// clauseStart returns the offset where the clause holding offset i begins:
+// just after the last clause break (clauseBreakRE) before i on its line, or
+// the line's start.
+func clauseStart(text string, i int) int {
+	start, _ := lineBounds(text, i)
+	if breaks := clauseBreakRE.FindAllStringIndex(text[start:i], -1); len(breaks) > 0 {
+		return start + breaks[len(breaks)-1][1]
+	}
+	return start
 }
 
 // lineBounds returns the start and end offsets of the line of text that

@@ -53,9 +53,10 @@ const newSessionQueryRunes = 256
 // a grouping directory may be where someone wants a session. Hidden
 // directories are skipped, as findProject skips them. A path reachable from
 // two roots (~/Projects and ~/Projects/beejax) is listed once, by the first
-// root in config order that reaches it (when a nested root is a direct child
-// of the outer root, its projects then sit in the outer root's org group,
-// which carries the same label; a deeper nested root keeps its own group).
+// root in config order that reaches it. (With the outer root first, a nested
+// root that is a direct child has its projects filed under the outer root's
+// org group, which has the same label. A deeper nested root keeps its own
+// group.)
 func listRemoteProjects(roots []string) []remoteProject {
 	seen := map[string]bool{}
 	var out []remoteProject
@@ -202,16 +203,19 @@ func isLauncherSubcommand(q string) bool {
 // target validates the request and returns what to launch, or the HTTP
 // status, error code and message to refuse it with (status 0 on success).
 func (b newSessionRequest) target(r *webRemote) (target string, status int, code, msg string) {
-	dir := strings.TrimSpace(b.Dir)
+	// Dir is a server-produced identifier, matched exactly against the
+	// listing, so it is not trimmed (a listed directory whose name ends in a
+	// space must still match); trimming only decides whether it was sent.
+	hasDir := strings.TrimSpace(b.Dir) != ""
 	query := strings.TrimSpace(b.Query)
 	switch {
-	case dir != "" && query != "":
+	case hasDir && query != "":
 		return "", http.StatusBadRequest, "body", "send dir or query, not both"
-	case dir != "":
-		if !r.listedProject(dir) {
+	case hasDir:
+		if !r.listedProject(b.Dir) {
 			return "", http.StatusBadRequest, "unknown_dir", "that project is no longer listed; refresh and pick again"
 		}
-		return dir, 0, "", ""
+		return b.Dir, 0, "", ""
 	case query != "":
 		if hasControlRunes(query) || strings.ContainsAny(query, "\n\t") || utf8.RuneCountInString(query) > newSessionQueryRunes {
 			return "", http.StatusBadRequest, "query", "that isn't a project name or path"
@@ -236,11 +240,14 @@ func (b newSessionRequest) target(r *webRemote) (target string, status int, code
 // refusing it as internal) rather than resolve a project.
 func (r *webRemote) handleNew(w http.ResponseWriter, req *http.Request) {
 	var body newSessionRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&body); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			remoteError(w, http.StatusBadRequest, "body", "request too large")
 		} else {
+			teardownLogf("remote: new: bad body: %v", err)
 			remoteError(w, http.StatusBadRequest, "body", "bad request body")
 		}
 		return

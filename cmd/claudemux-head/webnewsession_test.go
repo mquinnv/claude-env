@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -141,6 +142,7 @@ func TestTildePath(t *testing.T) {
 // they have printed, so a test can wait for that before cancelling.
 // sleepchild leaves a child holding stdout and stderr, as the real bash
 // launcher can, so killing the script alone doesn't close the pipes.
+// okchild prints a name and exits 0 but leaves such a child behind.
 func fakeLauncher(t *testing.T) (argsFile string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -156,6 +158,7 @@ failquiet) exit 1 ;;
 empty) exit 0 ;;
 sleepnoisy) printf 'starting\n' >&2; : > "$FAKE_CLAUDEMUX_MARKER"; exec sleep 5 ;;
 sleepchild) printf 'starting\n' >&2; sleep 5 & : > "$FAKE_CLAUDEMUX_MARKER"; wait ;;
+okchild) printf 'noise\nsess-name\n'; sleep 5 & exit 0 ;;
 *) printf 'noise\nsess-name\n' ;;
 esac
 `
@@ -235,6 +238,24 @@ func TestLaunchSessionDeadlineWithLingeringChild(t *testing.T) {
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("err = %v does not wrap context.DeadlineExceeded", err)
+	}
+}
+
+// A launcher that exits 0 but leaves a child holding its pipes has started
+// the session: once WaitDelay gives up on the pipes, launchSession returns
+// the name it printed rather than an error, and doesn't wait out the child.
+func TestLaunchSessionSuccessWithLingeringChild(t *testing.T) {
+	fakeLauncher(t)
+	t.Setenv("FAKE_CLAUDEMUX_MODE", "okchild")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	name, err := launchSession(ctx, "x")
+	if d := time.Since(start); d > 4*time.Second {
+		t.Errorf("took %v; the lingering child's pipes held launchSession", d)
+	}
+	if err != nil || name != "sess-name" {
+		t.Errorf("launchSession = %q, %v; want sess-name, nil", name, err)
 	}
 }
 
@@ -566,11 +587,29 @@ func TestRemoteProjectsRootErrors(t *testing.T) {
 		t.Error("the readable root's projects are missing")
 	}
 
-	// With every root readable, root_errors is left out.
-	r.projectDirs = r.projectDirs[:1]
+	// With every root readable, root_errors is left out, and a root that
+	// doesn't exist counts as readable: it is normal and stays silent.
+	root := r.projectDirs[0]
+	r.projectDirs = []string{root, filepath.Join(root, "missing")}
 	rec = remoteDo(t, h, http.MethodGet, "/api/remote/projects", testRemoteToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("missing root: got %d %s", rec.Code, rec.Body)
+	}
 	if strings.Contains(rec.Body.String(), "root_errors") {
 		t.Errorf("no failing roots: body %s mentions root_errors", rec.Body)
+	}
+	v.Projects = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		filepath.Join(root, "alpha"),
+		filepath.Join(root, "org"),
+		filepath.Join(root, "org", "beta"),
+		filepath.Join(root, "org", "gamma"),
+	}
+	if got := projectPaths(v.Projects); !reflect.DeepEqual(got, want) {
+		t.Errorf("missing root: projects = %v, want the readable root's %v", got, want)
 	}
 }
 
@@ -727,15 +766,72 @@ func TestRemoteNewSessionAuthAndType(t *testing.T) {
 	}
 }
 
+// A second launch while the first is still running is refused with 409
+// busy, not queued; the first still completes.
 func TestRemoteNewSessionOneAtATime(t *testing.T) {
-	r, h, launched := newSessionRemote(t)
-	r.launchMu.Lock()
-	defer r.launchMu.Unlock()
-	rec := remoteDo(t, h, http.MethodPost, "/api/remote/new", testRemoteToken, map[string]string{"query": "x"})
-	if rec.Code != http.StatusConflict || remoteCode(t, rec) != "busy" {
-		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	r, h, _ := newSessionRemote(t)
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	r.launch = func(ctx context.Context, q string) (string, error) {
+		started <- q
+		<-release
+		return "new-sess", nil
 	}
-	if len(*launched) != 0 {
-		t.Errorf("launched %v", *launched)
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		first <- remoteDoRaw(t, h, http.MethodPost, "/api/remote/new", "Bearer "+testRemoteToken, `{"query":"a"}`)
+	}()
+	select {
+	case q := <-started:
+		if q != "a" {
+			close(release)
+			t.Fatalf("first launch got query %q", q)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("the first launch never started")
+	}
+
+	rec := remoteDo(t, h, http.MethodPost, "/api/remote/new", testRemoteToken, map[string]string{"query": "b"})
+	close(release)
+	if rec.Code != http.StatusConflict || remoteCode(t, rec) != "busy" {
+		t.Errorf("second launch: got %d %s, want 409 busy", rec.Code, rec.Body)
+	}
+
+	select {
+	case rec := <-first:
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "new-sess") {
+			t.Errorf("first launch: got %d %s", rec.Code, rec.Body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first launch never finished")
+	}
+	select {
+	case q := <-started:
+		t.Errorf("the busy request launched %q", q)
+	default:
+	}
+}
+
+// The page branches on the new-session error codes, so each must be both
+// emitted by webnewsession.go and compared against by the page. ("busy" is
+// emitted too, but the page shows it through the generic error toast; the
+// bare word also appears in unrelated page code, so it isn't checked here.)
+func TestRemoteNewSessionPageAndServerAgreeOnCodes(t *testing.T) {
+	page := string(webRemoteHTML)
+	src, err := os.ReadFile("webnewsession.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{"launch_timeout", "unknown_dir"} {
+		if !regexp.MustCompile(`\bcode\s*===\s*'` + code + `'`).MatchString(page) {
+			t.Errorf("the page never checks for code %q", code)
+		}
+		if !strings.Contains(string(src), `"`+code+`"`) {
+			t.Errorf("webnewsession.go never emits code %q", code)
+		}
+	}
+	if !strings.Contains(string(src), `"busy"`) {
+		t.Error(`webnewsession.go never emits code "busy"`)
 	}
 }

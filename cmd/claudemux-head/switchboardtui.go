@@ -942,13 +942,21 @@ func launchSession(ctx context.Context, query string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	// A child of the launcher that inherited the pipes must not keep Run
-	// blocked past the deadline: SIGKILL reaches only the launcher itself.
+	// blocked: after the launcher exits, or is killed at the deadline
+	// (SIGKILL reaches only the launcher), Run waits at most WaitDelay for
+	// the pipes to close.
 	cmd.WaitDelay = swLaunchWaitDelay
 	err := cmd.Run()
-	// The launcher exited 0 but a child still holds its pipes: the session
-	// was started and its name is already on stdout, so that is a success.
-	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
-		err = nil
+	// The launcher exited 0 (a child may still hold its pipes): the session
+	// was started and its name is already on stdout, so that is a success —
+	// even if the WaitDelay pushed Run past the deadline.
+	if cmd.ProcessState != nil && cmd.ProcessState.Success() && (err == nil || errors.Is(err, exec.ErrWaitDelay)) {
+		if name := swLastLine(stdout.String()); name != "" {
+			return name, nil
+		}
+		if ctx.Err() == nil {
+			err = nil
+		}
 	}
 	if err != nil {
 		detail := swLastLine(stderr.String())

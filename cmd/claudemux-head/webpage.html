@@ -142,12 +142,14 @@
   'use strict';
   // The New session link leads to the phone remote's picker, which only
   // exists when web.control is on: show it once /remote answers. A 404
-  // means web.control is off (expected, not logged); any other failure
-  // hides the link until reload, so warn about it.
+  // means web.control is off; with the glasses remote on, the probe is
+  // redirected to /remote/ and gets 401 instead. Either way the link stays
+  // hidden (expected, not logged); any other failure hides the link until
+  // reload, so warn about it.
   fetch('/remote', { method: 'HEAD' }).then(function (r) {
     if (r.ok) {
       document.getElementById('newlink').hidden = false;
-    } else if (r.status !== 404) {
+    } else if (r.status !== 404 && r.status !== 401) {
       console.warn('remote probe: unexpected status', r.status);
     }
   }).catch(function (e) { console.warn('remote probe failed:', e); });

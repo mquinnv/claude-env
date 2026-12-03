@@ -45,6 +45,25 @@ func TestScreenShowsDraftPR(t *testing.T) {
 		// Offer words after the mention do not suppress it.
 		{"Opened draft PR #8; let me know if you want changes", true},
 		{"Opened draft PR #7\nPR #7 is now ready for review", false},
+		// A ready mark earlier in the mention's own clause hides the draft;
+		// one in an earlier clause is about another PR.
+		{"Marked draft PR #42 ready for review.", false},
+		{"Marked draft PR #42 as ready for review", false},
+		{"Marked PR #41 ready for review; opened draft PR #42", true},
+		// A "?" after the mention in the same clause hides it, even with no
+		// offer words.
+		{"Open this as a draft PR for review?", false},
+		{"Draft PR or ready PR?", false},
+		// A negation in an earlier clause does not suppress the mention.
+		{"Not merged yet, opened draft PR #42", true},
+		// "Note" is not "not".
+		{"Note: opened draft PR #42", true},
+		// A curly apostrophe offer counts like a straight one.
+		{"I’ll open a draft PR", false},
+		// The --undo guard decides this one: the draft mention is the
+		// "gh pr ready 7 --undo" match itself, so the ready phrase after it
+		// on the same line would hide the draft without the guard.
+		{"Opened draft PR #7\n$ gh pr ready 7 --undo  # is now ready for review", true},
 	} {
 		if got := screenShowsDraftPR(tc.screen); got != tc.want {
 			t.Errorf("%q: got %v, want %v", tc.screen, got, tc.want)

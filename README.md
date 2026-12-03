@@ -490,12 +490,14 @@ For each waiting session it shows:
   number key or Enter you press, and a failed call retries after a back-off,
   and the next session in the queue is drafted while you read this one.
   When the screen shows a draft PR, `/pr-loop` leads the replies (not in a
-  dialog, not when a quick reply already is `/pr-loop`, and not right after
-  a `/pr-loop` run). A suggestion that asks for a review of code or a PR
-  ("review the PR", not a passing mention like "skip the review") is
-  offered as `/pr-loop` instead, with the same dialog and quick-reply
-  exceptions; a review of a plan, spec, design, doc, logs, output, errors,
-  traces, results or a screenshot is left as written. The glasses apply the same draft and review rules, but always
+  dialog, not when a quick reply already is `/pr-loop`, and not while the
+  last prompt sent was `/pr-loop`). A suggestion that asks for a review of
+  code or a PR ("review the PR", not a passing mention like "skip the
+  review") is offered as `/pr-loop` instead, with the same dialog and
+  quick-reply exceptions; a review whose text mentions anywhere a plan,
+  spec, design, doc(s), document, proposal, wording, copy, readme, log(s),
+  output, error(s), trace(s), result(s) or a screenshot is left as written
+  ("error handling" does not count as a mention of errors). The glasses apply the same draft and review rules, but always
   offer a bare `/pr-loop` and, having no last prompt to check, may offer it
   again right after a run. Their safety filter runs first, so a slash-form
   review (`/code-review`) or a `/pr-loop 3` from the model is dropped, not

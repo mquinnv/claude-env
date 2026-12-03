@@ -246,14 +246,18 @@ func TestAskHookPermissionRequestForQuestionIsIgnored(t *testing.T) {
 	}
 }
 
-func TestAskHookUserPromptSubmitRemovesPermitMarker(t *testing.T) {
+// UserPromptSubmit also fires on turns Claude Code starts itself, such as a
+// background agent reporting back, while a subagent's permission dialog is
+// still open. The permit marker must survive it; the head's pane probe is what
+// notices the dialog closing.
+func TestAskHookUserPromptSubmitKeepsPermitMarker(t *testing.T) {
 	home := t.TempDir()
 	runAskHook(t, home,
 		`{"hook_event_name":"PermissionRequest","tool_name":"Bash","session_id":"sess-1"}`)
 	runAskHook(t, home,
 		`{"hook_event_name":"UserPromptSubmit","session_id":"sess-1"}`)
-	if _, err := os.Stat(permitMarkerPath(home, "sess-1")); err == nil {
-		t.Error("permit marker survived a new prompt (UserPromptSubmit)")
+	if _, err := os.Stat(permitMarkerPath(home, "sess-1")); err != nil {
+		t.Errorf("permit marker removed by UserPromptSubmit: %v", err)
 	}
 }
 

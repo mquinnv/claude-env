@@ -320,7 +320,12 @@ func compactJQ(raw json.RawMessage) []byte {
 // <session_id>.permit.json, naming the tool. Nothing here removes that marker
 // when the dialog is answered — no hook fires on approval — so the head
 // confirms against the claude pane that the dialog is still up (permit.go);
-// the marker only tells it when to look. UserPromptSubmit clears it.
+// the marker only tells it when to look, and the pane says when it is gone.
+// UserPromptSubmit deliberately leaves it: that event also fires on turns
+// Claude Code starts by itself (a background agent reporting back, a message
+// from another session), and those run while a subagent's dialog is still
+// open. Clearing there hid a dialog that then sat unanswered for hours under
+// a "Thinking" row.
 //
 // MUST stay silent on stdout: UserPromptSubmit stdout is injected into the
 // model's context, and JSON on PermissionRequest's stdout can answer the
@@ -399,7 +404,6 @@ func runHookAsk(stdin io.Reader, _, stderr io.Writer, getenv func(string) string
 		}
 	case "UserPromptSubmit":
 		os.Remove(marker)
-		os.Remove(permit)
 	}
 
 	// Prune markers (and orphaned .tmp.<pid> files from a crashed run) for

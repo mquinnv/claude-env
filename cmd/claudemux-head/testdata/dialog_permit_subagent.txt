@@ -1,0 +1,22 @@
+✻ Waiting for 2 background agents to finish
+
+⏺ Agent "Code review PR 1058" finished · 1m 12s
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command · from the pr-review-toolkit:pr-te… agent
+ View filtered grep results
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ F=/Users/me/.claude-accounts/ameriglide/projects/-Users-michael-Projects-remix--claude-worktrees-agent-a26859b83328baf75/af40a99e-b4ad-4fe1-b8a9-9640482ddfca/tool-results/br5ure0tn.txt; sed -n '/^---$/,$p'
+ │ $F | grep -v "ui/generated\|gql/src/generated" | cut -c1-220 | head -80
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ Claude requested permissions to edit /Users/me/.claude/projects/-Users-michael-Projects-remix--claude-worktrees-agent-a26859b83328baf75/af40a99e-b4ad-4fe1-b8a9-9640482ddfca/tool-results/br5ure0tn.txt which
+ │ is a sensitive file. /Users/me/.claude-accounts/ameriglide/projects/-Users-michael-Projects-remix--claude-worktrees-agent-a26859b83328baf75/af40a99e-b4ad-4fe1-b8a9-9640482ddfca… [+27 chars] resolves
+ │ through a symlink to /Users/me/.claude/projects/-Users-michael-Projects-remix--claude-worktrees-agent-a26859b83328baf75/af40a99e-b4ad-4fe1-b8a9-9640482ddfca/tool-results/br5ure… [+7 chars], which is
+ │ outside the allowed working directories.
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── crm-888-view-quote-link ─

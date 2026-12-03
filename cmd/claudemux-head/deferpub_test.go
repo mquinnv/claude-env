@@ -238,6 +238,17 @@ func TestUndeferMessage(t *testing.T) {
 	if got := undeferMessage("a\tb", "c\nd"); got != "Blocker cleared (was: a b): c d" {
 		t.Errorf("got %q", got)
 	}
+	// A slash-command note is typed bare, so it runs as a command and arms the
+	// head's teardown watch like a hand-typed /done.
+	if got := undeferMessage("waiting on CI", " /done "); got != "/done" {
+		t.Errorf("slash-command note = %q, want it typed bare", got)
+	}
+	if got := undeferMessage("", "/done --force"); got != "/done --force" {
+		t.Errorf("slash-command note with args = %q, want it typed bare", got)
+	}
+	if got := undeferMessage("waiting on CI", "/done"); !teardownCommandTyped(got, "/done") {
+		t.Errorf("undefer /done = %q, does not arm the teardown watch", got)
+	}
 }
 
 func TestUndeferBlocked(t *testing.T) {

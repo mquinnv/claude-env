@@ -212,8 +212,18 @@ func undeferPromptText(input string) string {
 // the session can tell which wait just ended. Both parts are flattened like any
 // defer text — the message is typed into claude's input as one line, and a
 // stray newline would submit it early.
+//
+// A note that is itself a slash command ("/done", "/done --force") is typed
+// bare. Behind the "Blocker cleared" lead it is prose: the model may still act
+// on it, but it never runs as a command, and the head's teardown watch — which
+// arms only on a prompt that opens with "/" (teardownCommandTyped) — never
+// sees the wrap-up. Bare, it runs as the command it is, and the session-closing
+// watch arms exactly as it does for one typed by hand.
 func undeferMessage(blocker, text string) string {
 	text = sanitizeDeferReason(text)
+	if strings.HasPrefix(text, "/") {
+		return text
+	}
 	if blocker = sanitizeDeferReason(blocker); blocker != "" {
 		return "Blocker cleared (was: " + blocker + "): " + text
 	}

@@ -292,7 +292,7 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
 /* ---------- wide (desktop): sidebar | center | screen ---------- */
 #sidebar { display: none; }
 .kbd-hint { display: none; }
-@media (min-width: 1100px) {
+@media (min-width: 1200px) {
   :root {
     --side-w: 280px; --screen-w: clamp(420px, 38vw, 720px);
     /* The center column's edges, for the fixed composer and toast. Once the
@@ -449,7 +449,7 @@ if (wantNewSheet && !/token=/.test(location.hash)) history.replaceState(null, ''
 let token = hashToken || store.get(TOKEN_KEY) || '';
 
 // Wide (desktop) layout: sidebar | center | screen. See the @media block.
-const WIDE = window.matchMedia('(min-width: 1100px)');
+const WIDE = window.matchMedia('(min-width: 1200px)');
 
 // ---------- state ----------
 const S = {
@@ -881,7 +881,7 @@ function renderEmpty() {
   box.append(el('div', 'empty-sub', S.online
     ? (S.sessions.length ? busy.length + ' session' + (busy.length === 1 ? '' : 's') + ' working. This screen moves to the next one that needs you.' : 'No sessions are running.')
     : 'Retrying…'));
-  if (S.online && S.sessions.length) {
+  if (S.online && S.sessions.length && !WIDE.matches) {
     const list = el('div', 'mini-list');
     S.sessions.forEach(s => list.append(sessionRow(s)));
     box.append(list);
@@ -1007,6 +1007,16 @@ function renderDetail() {
 
   m.append(card);
 
+  // Wide only: what the keyboard does here (the handler is onShortcut).
+  // It sits right under the card, or under the options when there are some,
+  // so it stays above the fold.
+  const appendKbdHint = () => {
+    if (WIDE.matches && (ds.waiting || ds.dialog)) {
+      m.append(el('div', 'kbd-hint', '1–9 choose · j/k next/prev · s skip · d defer · / reply · n new'));
+    }
+  };
+  if (!(ds.dialog && (fc && fc.options || []).some(o => o.n >= 1 && o.n <= 9))) appendKbdHint();
+
   // Summary-model suggestions.
   if (ds.waiting) {
     const lab = el('div', 'section-label');
@@ -1063,6 +1073,7 @@ function renderDetail() {
         opts.append(b);
       });
       m.append(opts);
+      appendKbdHint();
     }
     const keys = el('div', 'keys');
     if (!rows.length) ['1', '2', '3', '4'].forEach(k => {
@@ -1077,10 +1088,6 @@ function renderDetail() {
       keys.append(b);
     });
     m.append(keys);
-  }
-  // Wide only: what the keyboard does here (the handler is onShortcut).
-  if (WIDE.matches && (ds.waiting || ds.dialog)) {
-    m.append(el('div', 'kbd-hint', '1–9 choose · j/k next/prev · s skip · d defer · / reply · n new'));
   }
 
   // Fixed replies: always available while waiting at a prompt.
@@ -1510,7 +1517,7 @@ input.addEventListener('input', autosize);
 input.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendTyped(); }
   // Wide: Esc leaves the box (back to shortcuts); it never reaches the session.
-  else if (e.key === 'Escape' && WIDE.matches) { e.preventDefault(); input.blur(); }
+  else if (e.key === 'Escape' && WIDE.matches && !e.isComposing) { e.preventDefault(); input.blur(); }
 });
 $('sendBtn').onclick = sendTyped;
 // Keep focus in the textarea when the send button is tapped, so the
@@ -1605,6 +1612,10 @@ function onShortcut(e) {
   if (!WIDE.matches || !token) return;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
   if (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable]')) return;
+  if (e.key === 'Escape') {
+    if ($('confirmHost').childNodes.length) { $('confirmHost').textContent = ''; e.preventDefault(); return; }
+    if (!$('newSheet').classList.contains('hidden')) { closeNewSheet(); e.preventDefault(); return; }
+  }
   if (!$('sheet').classList.contains('hidden') || !$('newSheet').classList.contains('hidden')) return;
   if ($('confirmHost').childNodes.length) return;
   const k = e.key;
@@ -1619,7 +1630,9 @@ function onShortcut(e) {
     const to = i < 0 ? (next ? rows[0] : null) : rows[next ? i + 1 : i - 1];
     if (to) openSession(to.dataset.name); else done = false;
   } else if (k === 's') {
-    if (!$('skipBtn').classList.contains('hidden')) $('skipBtn').click(); else done = false;
+    // A pinned session has no Skip; the same key goes back to the queue.
+    const b = $(S.pinned ? 'queueBtn' : 'skipBtn');
+    if (!b.classList.contains('hidden')) b.click(); else done = false;
   } else if (k === 'd') {
     $('deferBtn').click();
   } else if (k === 'Escape') {

@@ -289,6 +289,7 @@ func newTestRemoteWith(t *testing.T, fleet *webFleet, gen remoteSuggester, token
 	r.tmux = ft
 	r.vimMode = false
 	r.sleep = ft.sleep
+	r.lastText = nil
 	h := webHandlerWith(fleet, webAllow{}, nil, func(mux *http.ServeMux) { r.register(mux, tokenErr) })
 	return r, ft, h
 }
@@ -2373,5 +2374,30 @@ func TestRemotePageNeverParsesHTML(t *testing.T) {
 		if strings.Contains(page, banned) {
 			t.Errorf("webremote.html uses %s", banned)
 		}
+	}
+}
+
+func TestBuildRemoteFocus(t *testing.T) {
+	// The page reads the escape-stripped -e capture, so test from the ansi fixture.
+	screen := remoteScreenText(readFixture(t, "dialog_ask_single_ansi.txt"), remoteScreenLines)
+	f := buildRemoteFocus(screen, "ignored: a dialog wins")
+	if f == nil || f.Kind != "ask" || f.Text != "Which colour do you choose?" {
+		t.Fatalf("ask focus = %+v", f)
+	}
+	if len(f.Options) < 3 || f.Options[0] != (remoteFocusRow{1, "Red"}) || f.Options[2] != (remoteFocusRow{3, "Blue"}) {
+		t.Errorf("ask options = %+v", f.Options)
+	}
+
+	permit := buildRemoteFocus(remoteScreenText(readFixture(t, "dialog_permit_bash_ansi.txt"), remoteScreenLines), "")
+	if permit == nil || permit.Kind != "permit" || permit.Text == "" || len(permit.Options) == 0 {
+		t.Errorf("permit focus = %+v", permit)
+	}
+
+	msg := buildRemoteFocus(idleScreen(""), "  Tests pass. Merge it?  ")
+	if msg == nil || msg.Kind != "message" || msg.Text != "Tests pass. Merge it?" || len(msg.Options) != 0 {
+		t.Errorf("message focus = %+v", msg)
+	}
+	if got := buildRemoteFocus(idleScreen(""), ""); got != nil {
+		t.Errorf("no dialog, no text: focus = %+v, want nil", got)
 	}
 }

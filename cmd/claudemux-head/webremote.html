@@ -97,6 +97,25 @@ main {
 .summary { color: var(--dim); font-size: 14px; }
 .facts { color: var(--faint); font-size: 12px; margin-top: 4px; display: flex; gap: 10px; flex-wrap: wrap; }
 
+.focus {
+  margin: 0 14px 14px; padding: 10px 12px; border-radius: 10px;
+  background: var(--panel2); border-left: 3px solid var(--accent);
+}
+.focus-label {
+  font-size: 11px; font-weight: 700; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; margin-bottom: 4px;
+}
+.focus-text {
+  font-size: 15px; line-height: 1.4; white-space: pre-wrap; word-break: break-word;
+}
+.focus.permit .focus-text, .focus.plan .focus-text { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+.opts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.opt {
+  display: flex; align-items: center; gap: 10px; text-align: left;
+  min-height: 48px; padding: 8px 12px; border-radius: 12px; background: var(--chip); border: 1px solid var(--chip-line);
+  font-weight: 600; font-size: 15px;
+}
+.opt .keynum { flex: none; }
+
 .screen-card { margin-top: 18px; background: var(--panel2); }
 .screen-bar {
   display: flex; align-items: center; justify-content: space-between;
@@ -816,15 +835,54 @@ function openSession(name) {
   window.scrollTo(0, 0);
 }
 
+// The screen card survives re-renders: rebuilding it every poll killed a
+// scroll in progress (iOS drops the gesture when its element is replaced)
+// and snapped it back. While a finger or wheel is on it, re-renders wait.
+const SCR = { card: null, pre: null, tog: null, name: null, text: null, until: 0, touching: false, pending: false, flush: null };
+function screenBusy() { return SCR.touching || Date.now() < SCR.until; }
+function screenActivity(ms) {
+  SCR.until = Math.max(SCR.until, Date.now() + ms);
+  clearTimeout(SCR.flush);
+  SCR.flush = setTimeout(() => {
+    if (screenBusy()) { screenActivity(200); return; }
+    if (SCR.pending) { SCR.pending = false; try { renderDetail(); } catch (e) { pageError(e); } }
+  }, Math.max(0, SCR.until - Date.now()) + 50);
+}
+function makeScreenCard() {
+  SCR.card = el('div', 'card screen-card');
+  const bar = el('div', 'screen-bar');
+  bar.append(el('span', null, 'Screen'));
+  SCR.tog = el('button', 'screen-toggle');
+  SCR.tog.onclick = () => { S.screenTall = !S.screenTall; renderDetail(); };
+  bar.append(SCR.tog);
+  SCR.pre = el('pre', 'screen mono');
+  const p = SCR.pre;
+  p.addEventListener('touchstart', () => { SCR.touching = true; screenActivity(800); }, { passive: true });
+  const up = () => { SCR.touching = false; screenActivity(800); };
+  p.addEventListener('touchend', up, { passive: true });
+  p.addEventListener('touchcancel', up, { passive: true });
+  p.addEventListener('scroll', () => screenActivity(600), { passive: true });
+  p.addEventListener('wheel', () => screenActivity(600), { passive: true });
+  SCR.card.append(bar, p);
+  SCR.name = null; SCR.text = null;
+}
+
+const FOCUS_LABEL = { ask: 'Question', permit: 'Permission', plan: 'Plan ready', dialog: 'Dialog open', message: 'Claude said' };
+
 function renderDetail() {
   const s = byName(S.current);
   if (!s) { renderEmpty(); return; }
+  // Hold the whole re-render while the screen is being scrolled: it is
+  // replayed once the finger lifts and momentum settles.
+  if (SCR.card && SCR.card.isConnected && SCR.name === s.name && screenBusy()) { SCR.pending = true; return; }
+  SCR.pending = false;
   const d = S.detail && S.detail.session.name === s.name ? S.detail : null;
   const ds = d ? d.session : s;
-  const m = $('main');
-  const keepScroll = m.querySelector('.screen');
-  const prevScroll = keepScroll ? { top: keepScroll.scrollTop, atBottom: keepScroll.scrollTop + keepScroll.clientHeight >= keepScroll.scrollHeight - 8 } : null;
-  m.textContent = '';
+  const main = $('main');
+  const winY = window.scrollY;
+  // Everything but the screen card is rebuilt into a fragment and swapped in
+  // one go, so the page never collapses (which threw the window to the top).
+  const m = document.createDocumentFragment();
   apiBanner(m);
   // A failed refresh is always shown: with an older payload on screen it
   // says how old; with none it says we're retrying.
@@ -843,6 +901,15 @@ function renderDetail() {
   head.append(t);
   head.append(el('span', 'pill ' + stateClass(ds), stateText(ds)));
   card.append(head);
+
+  // What it wants from you, first: the open question, or its last message.
+  const fc = d && d.focus;
+  if (fc && (fc.text || (fc.options && fc.options.length))) {
+    const box = el('div', 'focus ' + fc.kind);
+    box.append(el('div', 'focus-label', FOCUS_LABEL[fc.kind] || 'Now'));
+    if (fc.text) box.append(el('div', 'focus-text', fc.text));
+    card.append(box);
+  }
 
   const meta = el('div', 'meta');
   if (ds.topic) meta.append(el('div', 'topic', ds.topic));
@@ -901,8 +968,22 @@ function renderDetail() {
   // Dialog: the raw keys, under the summary model's labelled picks.
   if (ds.dialog) {
     m.append(el('div', 'section-label', 'Answer'));
+    // With the dialog's rows read, each choice is a labelled button that
+    // presses its digit; otherwise the bare 1-4 keys.
+    const rows = (fc && fc.options || []).filter(o => o.n >= 1 && o.n <= 9);
+    if (rows.length) {
+      const opts = el('div', 'opts');
+      rows.forEach(o => {
+        const k = String(o.n);
+        const b = el('button', 'opt');
+        b.append(el('span', 'keynum', k), el('span', null, o.label));
+        b.onclick = () => sendWithUndo('Pressing ' + k + ' (' + o.label + ') in ' + ds.name, () => doKey(ds.name, ds.episode, k, true));
+        opts.append(b);
+      });
+      m.append(opts);
+    }
     const keys = el('div', 'keys');
-    ['1', '2', '3', '4'].forEach(k => {
+    if (!rows.length) ['1', '2', '3', '4'].forEach(k => {
       const b = el('button', 'key', k);
       b.onclick = () => sendWithUndo('Pressing ' + k + ' in ' + ds.name, () => doKey(ds.name, ds.episode, k, true));
       keys.append(b);
@@ -930,25 +1011,36 @@ function renderDetail() {
 
   // The terminal itself goes last: the replies above are what you came
   // for, and the screen is there to check them against.
+  let keep = null;
   if (d && d.screen_error) {
     const sc = el('div', 'card screen-card');
     sc.append(el('div', 'note bad', 'Couldn’t read the terminal: ' + d.screen_error));
     m.append(sc);
   } else if (d && d.screen) {
-    const sc = el('div', 'card screen-card');
-    const bar = el('div', 'screen-bar');
-    bar.append(el('span', null, 'Screen'));
-    const tog = el('button', 'screen-toggle', S.screenTall ? 'Less' : 'More');
-    tog.onclick = () => { S.screenTall = !S.screenTall; renderDetail(); };
-    bar.append(tog);
-    const pre = el('pre', 'screen mono' + (S.screenTall ? ' tall' : ''), d.screen);
-    sc.append(bar, pre);
-    m.append(sc);
-    requestAnimationFrame(() => {
-      if (!prevScroll || prevScroll.atBottom) pre.scrollTop = pre.scrollHeight;
-      else pre.scrollTop = prevScroll.top;
-    });
+    // Reuse the live card for the same session; a new one otherwise.
+    const reuse = SCR.card && SCR.card.isConnected && SCR.card.parentNode === main && SCR.name === s.name;
+    if (!reuse) makeScreenCard();
+    const pre = SCR.pre;
+    SCR.tog.textContent = S.screenTall ? 'Less' : 'More';
+    const tallChanged = pre.classList.contains('tall') !== S.screenTall;
+    pre.classList.toggle('tall', S.screenTall);
+    if (!reuse || SCR.text !== d.screen || tallChanged) {
+      // Follow the bottom only if you were already there (or it's new).
+      const atBottom = !reuse || pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
+      const top = pre.scrollTop;
+      if (SCR.text !== d.screen) pre.textContent = d.screen;
+      SCR.text = d.screen; SCR.name = s.name;
+      if (reuse) pre.scrollTop = atBottom ? pre.scrollHeight : top;
+      else requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
+    }
+    if (reuse) keep = SCR.card; else m.append(SCR.card);
   }
+
+  // Swap: drop everything but the kept screen card, put the new content
+  // above it, then hold the window where it was.
+  Array.from(main.childNodes).forEach(n => { if (n !== keep) n.remove(); });
+  main.insertBefore(m, keep);
+  if (window.scrollY !== winY) window.scrollTo(0, winY);
 
   renderComposer(ds);
 }

@@ -192,6 +192,9 @@ type webRemote struct {
 	vimAssumed bool
 	// sleep is time.Sleep, swapped out by tests.
 	sleep func(time.Duration)
+	// lastText is the last assistant message of a pane's transcript, ""
+	// when unknown; nil skips the read (tests).
+	lastText func(pane string) string
 	// writeMu serializes everything that types: two phones (or a double
 	// tap) must not interleave their keystrokes in one prompt.
 	writeMu sync.Mutex
@@ -292,6 +295,7 @@ func newWebRemote(fleet *webFleet, cfg Config, token string, gen remoteSuggester
 		vimAssumed: assumed,
 		sleep:      time.Sleep,
 		answered:   map[string]string{},
+		lastText:   webRemoteLastText(),
 
 		projectDirs: slices.Clone(cfg.Launch.ProjectDirs),
 		launch:      launchSession,
@@ -552,6 +556,69 @@ type remoteSessionView struct {
 	Suggestions remoteSuggestState `json:"suggestions"`
 	// ScreenError says why Screen is empty when the pane could not be read.
 	ScreenError string `json:"screen_error,omitempty"`
+	// Focus is what the session is asking, for the top of the page.
+	Focus *remoteFocus `json:"focus,omitempty"`
+}
+
+// remoteFocus is what the session wants from you, read so the page can lead
+// with it instead of making you dig through the screen: an open dialog's
+// question and numbered choices, or else Claude's last message.
+type remoteFocus struct {
+	Kind    string           `json:"kind"` // ask | permit | plan | dialog | message
+	Text    string           `json:"text"`
+	Options []remoteFocusRow `json:"options,omitempty"`
+}
+
+type remoteFocusRow struct {
+	N     int    `json:"n"`
+	Label string `json:"label"`
+}
+
+// remoteFocusRunes caps Focus.Text; the screen below has the rest.
+const remoteFocusRunes = 700
+
+// buildRemoteFocus reads plain (escape-free) screen text for a dialog and
+// falls back to lastText, the transcript's last assistant message. Nil when
+// there is neither.
+func buildRemoteFocus(plain, lastText string) *remoteFocus {
+	dlg := parsePaneDialog(plain)
+	if dlg.Kind != dialogNone {
+		f := &remoteFocus{Text: headRunes(strings.TrimSpace(dlg.Prompt), remoteFocusRunes)}
+		switch dlg.Kind {
+		case dialogAsk, dialogAskComplex:
+			f.Kind = "ask"
+		case dialogPermit:
+			f.Kind = "permit"
+		case dialogPlan:
+			f.Kind = "plan"
+		default:
+			f.Kind = "dialog"
+		}
+		for _, row := range dlg.Rows {
+			f.Options = append(f.Options, remoteFocusRow{N: row.N, Label: row.Label})
+		}
+		if f.Text != "" || len(f.Options) > 0 {
+			return f
+		}
+	}
+	if t := strings.TrimSpace(lastText); t != "" {
+		return &remoteFocus{Kind: "message", Text: tailRunes(t, remoteFocusRunes)}
+	}
+	return nil
+}
+
+// webRemoteLastText finds a pane's transcript the way the glasses remote
+// does and reads its last assistant message, cached on the file's size and
+// mtime so a 2s poll of an unchanged transcript costs one stat.
+func webRemoteLastText() func(pane string) string {
+	cache := &remoteTextCache{read: lastAssistantText}
+	return func(pane string) string {
+		path, ok := remoteTranscriptPath(paneMapDir(), claudeProjectsPath(), pane)
+		if !ok {
+			return ""
+		}
+		return cache.get(path)
+	}
 }
 
 func (r *webRemote) handleSession(w http.ResponseWriter, req *http.Request) {
@@ -579,6 +646,11 @@ func (r *webRemote) handleSession(w http.ResponseWriter, req *http.Request) {
 			captured = true
 			v.PromptEmpty = promptEmpty(raw, r.vimMode)
 			v.Screen = remoteScreenText(raw, remoteScreenLines)
+			last := ""
+			if r.lastText != nil {
+				last = r.lastText(s.ClaudePane)
+			}
+			v.Focus = buildRemoteFocus(v.Screen, last)
 			if v.PromptEmpty {
 				v.Screen = remoteTrimPromptBox(v.Screen)
 			}

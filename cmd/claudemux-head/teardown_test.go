@@ -330,6 +330,26 @@ func TestClientsOnSession(t *testing.T) {
 	}
 }
 
+// A killed session's client goes to the lobby before tmux's last session.
+// The conductor ferries clients session-to-session, so `-l` is whatever the
+// user left to get here — often a session they just deferred — and landing
+// there bypasses the conductor's queue entirely.
+func TestRescueSwitchesPreferLobby(t *testing.T) {
+	got := rescueSwitches("/dev/ttys004")
+	want := [][]string{
+		{"switch-client", "-c", "/dev/ttys004", "-t", "=switchboard"},
+		{"switch-client", "-c", "/dev/ttys004", "-l"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("rescueSwitches = %v, want %v", got, want)
+	}
+	for i := range want {
+		if !slices.Equal(got[i], want[i]) {
+			t.Errorf("attempt %d = %v, want %v", i, got[i], want[i])
+		}
+	}
+}
+
 // Outside tmux there is no pane to type into; the command must report that
 // rather than shelling out or silently succeeding.
 func TestTeardownSendCmdNoPane(t *testing.T) {

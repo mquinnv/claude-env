@@ -718,18 +718,40 @@ func clientsOnSession(listing, session string) []string {
 	return clients
 }
 
+// rescueSwitches is the ordered list of switch-client attempts that move
+// client off a session about to be killed; the first that succeeds wins.
+//
+// The lobby comes first. tmux's `-l` (the client's last session) used to,
+// on the theory that the client got here from the lobby — but the conductor
+// ferries a client straight from one session to the next, so `-l` is the
+// session before this one. When that is the session the user just deferred
+// to get here, finishing this one dropped them back into it: the conductor's
+// queue never chose it, tmux did. Landing on the lobby hands the choice back
+// to the conductor, which dispatches from its queue (oldest waiting, never
+// deferred) or parks there.
+//
+// `-l` stays as the fallback for a client with no lobby running. The "="
+// match on the lobby is exact-name, same as bin/claudemux uses, so a project
+// session merely prefixed "switchboard…" can't be selected by accident.
+func rescueSwitches(client string) [][]string {
+	return [][]string{
+		{"switch-client", "-c", client, "-t", "=switchboard"},
+		{"switch-client", "-c", client, "-l"},
+	}
+}
+
 // killSessionCmd ends the tmux session this pane lives in. It is the last
 // thing the process does: the kill takes the head down with everything else,
 // so there is no message to return and no state to render afterwards.
 //
 // Before the kill, every client attached to the dying session is switched
-// away — to its last session first (the switchboard lobby, when the client
-// was ferried here from there), then to the switchboard by name as a
-// fallback. Without this, tmux's default detach-on-destroy detaches the
-// client, which closes the whole terminal window when that terminal exists
-// only to run tmux. A client with nowhere to go (attached directly, no
-// lobby running) still detaches exactly as before — both switches failing
-// is not an error, it is the old behavior.
+// away — to the switchboard lobby first, then to tmux's per-client last
+// session when no lobby is running (see rescueSwitches). Without this,
+// tmux's default detach-on-destroy detaches the client, which closes the
+// whole terminal window when that terminal exists only to run tmux. A
+// client with nowhere to go (attached directly, no lobby running) still
+// detaches exactly as before — every switch failing is not an error, it is
+// the old behavior.
 //
 // nil when there is no pane to resolve a session from, so callers can append
 // it unconditionally — the same contract as renameTabCmd.
@@ -769,13 +791,10 @@ func killSessionCmd(selfPane string) tea.Cmd {
 		cancelList()
 		if listErr == nil {
 			for _, client := range clientsOnSession(string(listing), session) {
-				// `-l` is tmux's own per-client last session — wherever this
-				// client was before it landed here. The "=" match on the
-				// fallback is exact-name, same as bin/claudemux uses, so a
-				// project session merely prefixed "switchboard…" can't be
-				// selected by accident.
-				if run("switch-client", "-c", client, "-l") != nil {
-					_ = run("switch-client", "-c", client, "-t", "=switchboard")
+				for _, sw := range rescueSwitches(client) {
+					if run(sw...) == nil {
+						break
+					}
 				}
 			}
 		}

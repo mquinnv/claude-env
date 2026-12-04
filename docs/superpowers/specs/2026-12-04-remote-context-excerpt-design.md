@@ -47,7 +47,7 @@ the terminal.
 
   ```
   "context": {
-    "items": [ {"kind": "prompt"|"text"|"tool", "text": "...", "tool": "Bash"} ],
+    "items": [ {"kind": "prompt"|"text"|"tool"|"queued", "text": "...", "tool": "Bash"} ],
     "truncated": bool
   }
   ```
@@ -60,6 +60,27 @@ the terminal.
     - each `ToolUse` on a non-sidechain assistant event becomes `tool`, with a one-line label;
     - everything else is skipped (tool results, meta events, sidechain events, harness notices).
   - If no genuine prompt is found within the seeded events, start from the oldest seeded event and set `truncated: true`.
+- **Queued messages.** Messages sent while Claude is mid-turn wait in Claude Code's queue, and today the remote never shows them. Michael asked for them in this excerpt.
+  - The transcript records the queue as `type: "queue-operation"` events, each with an `operation`, and with `content` where noted:
+
+    | Operation | Content | Meaning |
+    | --- | --- | --- |
+    | `enqueue` | yes | message added to the queue |
+    | `dequeue` | no | front message delivered |
+    | `remove` | yes | that message left the queue (delivered mid-turn, or pulled back) |
+    | `popAll` | yes | everything pulled back into the input |
+
+    Counts in the local transcripts: about 13.7k `enqueue`, 9.9k `dequeue`, 3.8k `remove` and 3 `popAll`.
+  - `parseEvent` keeps `content` (`QueueText`) but not `operation`. Add `QueueOp string` to `Event`.
+  - The builder replays the operations across the seeded events, in order, into a pending list:
+    - `enqueue` appends the content;
+    - `dequeue` drops the first entry;
+    - `remove` drops the first entry whose text matches;
+    - `popAll` clears the list.
+  - Whatever is left is emitted as `kind: "queued"` items after everything else. They don't count toward the newest-first caps (each is capped at about 500 runes; at most 10 are shown).
+  - Harness traffic is not the human's message and is skipped: content starting with `<` covers task notifications and `<cross-session-message …>`, the same rule `genuinePrompt` uses.
+  - Accepted risk: an `enqueue` older than the seeded window whose `dequeue` falls inside it would drop the wrong entry. A `dequeue` with an empty list is a no-op.
+  - Page: a `queued` item renders like `prompt`, labelled "You · queued", at the bottom of the excerpt. On the phone the collapsed row adds "· N queued" so it's visible without expanding.
 - **Tool label** (`remoteToolLabel(ToolUse) string`). Collapse to one line, then cap at about 120 runes.
 
   | Tool | Label |
@@ -101,6 +122,7 @@ the terminal.
   - sidechain and meta events skipped;
   - no prompt in the window gives `truncated`;
   - the caps;
-  - each tool label, including a multi-line Bash command and missing inputs.
+  - each tool label, including a multi-line Bash command and missing inputs;
+  - the queue replay: enqueue, dequeue, remove, popAll, harness content skipped, and a dequeue with an empty list.
 - A `handleSession` test showing `context` present, and showing it absent when there is no transcript.
 - Visual checks on the preview server (`TestRemotePreviewServer`, extended with a fixture transcript for one session) at 1440×900 and 390×844. The phone layout is otherwise unchanged.

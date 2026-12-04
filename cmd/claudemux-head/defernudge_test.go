@@ -51,6 +51,13 @@ func TestPromptEmpty(t *testing.T) {
 		{"vim NORMAL footer", box("❯ ", "  -- NORMAL -- ⏵⏵ auto mode on"), false},
 		{"vim VISUAL footer", box("❯ ", "  -- VISUAL -- ⏵⏵ auto mode on"), false},
 		{"tail longer than 3 lines", box("❯ ", ins) + "a\nb\nc\n", false},
+		// While background agents or shells run, claude lists them under the
+		// footer, a row per agent; the panel is not part of the tail.
+		{"real: named box with agent panel", readFixture(t, "prompt_agentpanel.txt"), true},
+		{"agent panel, many agents", box("❯ ", ins) + "\n  ⏺ main\n  ◯ a · x\n  ◯ b · y\n  ◯ c · z\n  ◯ d · w\n", true},
+		{"agent panel under a draft", box("❯ fix it", ins) + "\n  ⏺ main\n  ◯ a · x\n", false},
+		{"agent panel not set off by a blank", box("❯ ", ins) + "a\nb\n  ⏺ main\n", false},
+		{"tail still long above the panel", box("❯ ", ins) + "a\nb\nc\n\n  ⏺ main\n", false},
 		{"prompt without glyph", box("hello", ins), false},
 	}
 	for _, c := range cases {

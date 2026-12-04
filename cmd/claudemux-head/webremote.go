@@ -884,7 +884,7 @@ func remotePromptState(raw string, vim bool) (empty bool, code string) {
 		top = i
 		break
 	}
-	if top < 0 || bottom-top < 2 || len(lines)-1-bottom > promptTailLines {
+	if top < 0 || bottom-top < 2 || promptTailLen(lines, bottom) > promptTailLines {
 		return false, "unrecognized"
 	}
 	if !strings.HasPrefix(strings.TrimSpace(lines[top+1]), "❯") {

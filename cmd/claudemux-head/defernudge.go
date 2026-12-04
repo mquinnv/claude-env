@@ -16,8 +16,44 @@ import (
 
 // promptTailLines bounds how much may follow the input box's bottom rule: the
 // mode/status footer, which is one line today and wraps to two on a narrow
-// pane. A longer tail means the bottom of the pane is something else.
+// pane. A longer tail means the bottom of the pane is something else. The
+// agent panel claude draws below the footer while background agents or shells
+// run is not counted; see promptTailLen.
 const promptTailLines = 3
+
+// agentPanelGlyphs open the rows of the agent panel claude draws under the
+// footer while background work runs ("⏺ main", then one "◯ general-purpose
+// waiting on 2 shells · …" row per agent), each followed by a space.
+var agentPanelGlyphs = []string{"⏺", "◯", "●", "○", "◉", "◐", "◑", "◒", "◓", "✻", "✓", "✔", "✗", "✘", "⏸"}
+
+func agentPanelLine(l string) bool {
+	l = strings.TrimSpace(l)
+	for _, g := range agentPanelGlyphs {
+		if strings.HasPrefix(l, g+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+// promptTailLen is how many lines follow the bottom rule at index bottom,
+// leaving out the agent panel: a run of panel rows at the very bottom, set off
+// from the footer by a blank line. The panel grows a row per agent, so it
+// cannot be bounded the way the footer is.
+func promptTailLen(lines []string, bottom int) int {
+	end := len(lines)
+	i := end
+	for i > bottom+1 && agentPanelLine(lines[i-1]) {
+		i--
+	}
+	if i < end && i > bottom+1 && strings.TrimSpace(lines[i-1]) == "" {
+		for i > bottom+1 && strings.TrimSpace(lines[i-1]) == "" {
+			i--
+		}
+		end = i
+	}
+	return end - 1 - bottom
+}
 
 // sgrDim is the escape claude emits immediately before ghost text in the input
 // box: the `Try "fix typecheck errors"` hint of a fresh session and the
@@ -58,7 +94,7 @@ func promptEmpty(capture string, vimMode bool) bool {
 		top = i
 		break
 	}
-	if top < 0 || bottom-top != 2 || len(lines)-1-bottom > promptTailLines {
+	if top < 0 || bottom-top != 2 || promptTailLen(lines, bottom) > promptTailLines {
 		return false
 	}
 	tail := lines[bottom+1:]

@@ -28,14 +28,153 @@ func TestParseEventReadsPRLink(t *testing.T) {
 	}
 }
 
-func TestLastPRLinkNewestWinsAndKeepsPrev(t *testing.T) {
-	prev := PRLink{Number: 1, Repo: "a/b"}
-	if got := lastPRLink([]Event{{Type: "user"}}, prev); got != prev {
-		t.Errorf("batch with no pr-link: got %+v, want prev %+v", got, prev)
+func prNums(links []PRLink) []int {
+	var out []int
+	for _, l := range links {
+		out = append(out, l.Number)
 	}
-	evs := []Event{{PR: PRLink{Number: 5, Repo: "a/b"}}, {Type: "user"}, {PR: PRLink{Number: 9, Repo: "a/b"}}}
-	if got := lastPRLink(evs, prev); got.Number != 9 {
-		t.Errorf("got #%d, want the newest, #9", got.Number)
+	return out
+}
+
+func TestAddPRLinksDistinctNewestLastAndKeepsPrev(t *testing.T) {
+	prev := []PRLink{{Number: 1, Repo: "a/b"}}
+	if got := addPRLinks([]Event{{Type: "user"}}, prev); !slices.Equal(prNums(got), []int{1}) {
+		t.Errorf("batch with no pr-link: got %v, want prev", prNums(got))
+	}
+	// Claude Code re-appends a sticky pr-link with each turn's metadata; a
+	// repeat moves the PR to the newest end instead of duplicating it.
+	evs := []Event{
+		{PR: PRLink{Number: 5, Repo: "a/b"}}, {Type: "user"},
+		{PR: PRLink{Number: 1, Repo: "a/b"}}, {PR: PRLink{Number: 5, Repo: "a/b"}},
+		{PR: PRLink{Number: 5, Repo: "c/d"}},
+	}
+	got := addPRLinks(evs, prev)
+	if !slices.Equal(prNums(got), []int{1, 5, 5}) || got[1].Repo != "a/b" || got[2].Repo != "c/d" {
+		t.Errorf("got %+v, want a/b#1, a/b#5, c/d#5", got)
+	}
+	if !slices.Equal(prNums(prev), []int{1}) {
+		t.Errorf("prev was modified: %v", prNums(prev))
+	}
+}
+
+func TestAddPRLinksCapsOldestOut(t *testing.T) {
+	var evs []Event
+	for n := 1; n <= maxLinkedPRs+3; n++ {
+		evs = append(evs, Event{PR: PRLink{Number: n, Repo: "a/b"}})
+	}
+	got := addPRLinks(evs, nil)
+	if len(got) != maxLinkedPRs || got[0].Number != 4 || got[len(got)-1].Number != maxLinkedPRs+3 {
+		t.Errorf("got %v, want the newest %d", prNums(got), maxLinkedPRs)
+	}
+}
+
+// The 2026-12-04 case: a coordinator on develop in the main checkout ran
+// `gh pr edit 1090 --add-label ...`, which printed the PR URL, so Claude Code
+// linked #1090 to it, and the PR showed on both it and the worktree session
+// whose branch is #1090's head. Only the latter owns it.
+func TestOwnedPRNeedsHeadBranchMatch(t *testing.T) {
+	pr1090 := PRLink{Number: 1090, Repo: "phenixcrm/clean"}
+	heads := map[string]string{prKey(pr1090): "feature/crm-901-softphone-hold-call-waiting"}
+	links := []PRLink{pr1090}
+
+	if got := ownedPR(links, heads, "develop"); got.Number != 0 {
+		t.Errorf("coordinator on develop owns %+v, want none", got)
+	}
+	if got := ownedPR(links, heads, "feature/crm-901-softphone-hold-call-waiting"); got != pr1090 {
+		t.Errorf("head-branch session owns %+v, want #1090", got)
+	}
+	// Head not looked up yet: not owned yet.
+	if got := ownedPR(links, map[string]string{}, "feature/crm-901-softphone-hold-call-waiting"); got.Number != 0 {
+		t.Errorf("unresolved head: owns %+v, want none", got)
+	}
+	// No branch known, or detached: nothing.
+	for _, b := range []string{"", "detached"} {
+		if got := ownedPR(links, map[string]string{prKey(pr1090): b}, b); got.Number != 0 {
+			t.Errorf("branch %q owns %+v, want none", b, got)
+		}
+	}
+}
+
+// A session that opened its own PR and then touched someone else's keeps its
+// own: the newest OWNED link wins, not the newest link.
+func TestOwnedPRSkipsNewerTouchedPRs(t *testing.T) {
+	own := PRLink{Number: 7, Repo: "a/b"}
+	touched := PRLink{Number: 8, Repo: "a/b"}
+	heads := map[string]string{prKey(own): "feat-x", prKey(touched): "feat-y"}
+	if got := ownedPR([]PRLink{own, touched}, heads, "feat-x"); got != own {
+		t.Errorf("got %+v, want own #7", got)
+	}
+	// Moving to the other branch moves the chip with no new lookup.
+	if got := ownedPR([]PRLink{own, touched}, heads, "feat-y"); got != touched {
+		t.Errorf("on feat-y got %+v, want #8", got)
+	}
+}
+
+// A stacked PR (base = another feature branch) whose head is the session's
+// branch is the session's, and so is a second PR opened from the same branch
+// later; the newer one wins.
+func TestOwnedPRStackedAndReopened(t *testing.T) {
+	older := PRLink{Number: 3, Repo: "a/b"}
+	newer := PRLink{Number: 4, Repo: "a/b"}
+	heads := map[string]string{prKey(older): "part-2", prKey(newer): "part-2"}
+	if got := ownedPR([]PRLink{older, newer}, heads, "part-2"); got != newer {
+		t.Errorf("got %+v, want the newer #4", got)
+	}
+}
+
+func TestUnresolvedPRs(t *testing.T) {
+	a, b := PRLink{Number: 1, Repo: "a/b"}, PRLink{Number: 2, Repo: "a/b"}
+	got := unresolvedPRs([]PRLink{a, b}, map[string]string{prKey(a): "x"})
+	if !slices.Equal(prNums(got), []int{2}) {
+		t.Errorf("got %v, want [2]", prNums(got))
+	}
+}
+
+func TestParseGHPRReadsHeadRef(t *testing.T) {
+	s, ok := parseGHPR([]byte(`{"state":"OPEN","headRefName":"feature/x","statusCheckRollup":[]}`), time.Now())
+	if !ok || s.HeadRef != "feature/x" {
+		t.Errorf("parse = %+v %v, want HeadRef feature/x", s, ok)
+	}
+}
+
+// The model end to end: links come from the transcript, heads from status
+// messages, and both the chip and @claudemux_pr follow ownership.
+func TestModelPublishesOnlyOwnedPR(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	line := strings.NewReplacer(`"prNumber":32`, `"prNumber":1090`, "ameriglide/it-admin", "phenixcrm/clean").Replace(prLinkLine)
+	if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := newEventReader(path)
+	r.SeedFromEnd(5)
+	m := model{reader: r, selfPane: "%1", sessionBranch: "develop"}
+	key := "phenixcrm/clean#1090"
+
+	if m.prStatusCmds() == nil {
+		t.Fatal("an unresolved link must be looked up")
+	}
+	if got := m.currentPR(); got.Number != 0 {
+		t.Fatalf("before lookup currentPR = %+v, want none", got)
+	}
+	m.prStatuses = m.withPRStatus(key, PRStatus{At: time.Now(), State: "OPEN", HeadRef: "feature/crm-901"})
+	m.maybePublishInfo()
+	if m.publishedPR != "" || m.prChipText() != "" {
+		t.Errorf("coordinator on develop: published %q chip %q, want neither", m.publishedPR, m.prChipText())
+	}
+
+	m.sessionBranch = "feature/crm-901"
+	m.maybePublishInfo()
+	if m.publishedPR != key {
+		t.Errorf("head-branch session published %q, want %q", m.publishedPR, key)
+	}
+	if m.prChipText() == "" {
+		t.Error("head-branch session shows no chip")
+	}
+
+	// A status for a PR the session does not link is dropped.
+	m.prStatuses = m.withPRStatus("x/y#1", PRStatus{HeadRef: "feature/crm-901"})
+	if _, ok := m.prStatuses["x/y#1"]; ok || len(m.prStatuses) != 1 {
+		t.Errorf("prStatuses = %v, want only %s", m.prStatuses, key)
 	}
 }
 
@@ -53,8 +192,8 @@ func TestEventReaderPRSurvivesRingAndTails(t *testing.T) {
 	}
 	r := newEventReader(path)
 	r.SeedFromEnd(5)
-	if got := r.PR(); got.Number != 32 {
-		t.Fatalf("after seed PR = %+v, want #32", got)
+	if got := prNums(r.PRs()); !slices.Equal(got, []int{32}) {
+		t.Fatalf("after seed PRs = %v, want [32]", got)
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
@@ -65,8 +204,8 @@ func TestEventReaderPRSurvivesRingAndTails(t *testing.T) {
 	if _, err := r.Tail(); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.PR(); got.Number != 40 {
-		t.Errorf("after tail PR = %+v, want #40", got)
+	if got := prNums(r.PRs()); !slices.Equal(got, []int{32, 40}) {
+		t.Errorf("after tail PRs = %v, want [32 40]", got)
 	}
 }
 

@@ -257,11 +257,9 @@ func (m *model) maybePublishInfo() []tea.Cmd {
 		m.publishedModel = v
 		cmds = append(cmds, publishOptionCmd(m.selfPane, infoModelOption, v))
 	}
-	var pr PRLink
-	if m.reader != nil {
-		pr = m.reader.PR()
-	}
-	if v := prOptionValue(pr); v != m.publishedPR {
+	// Only the PR the session owns (its branch is the PR's head), never one it
+	// merely touched, so two sessions never both claim a PR in the lobby.
+	if v := prOptionValue(m.currentPR()); v != m.publishedPR {
 		m.publishedPR = v
 		cmds = append(cmds, publishOptionCmd(m.selfPane, infoPROption, v))
 	}

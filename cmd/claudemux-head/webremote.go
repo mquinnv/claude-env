@@ -451,6 +451,15 @@ type remoteSession struct {
 	// Queue is the 1-based place in the conduct queue, 0 when not queued.
 	Queue int  `json:"queue"`
 	Pane  bool `json:"pane"`
+	// PR is the session's active pull request as "#N", PRURL its GitHub
+	// link, PRState its state from the heads' shared cache ("open",
+	// "draft", "merged", "closed"; omitted while unknown) and PRChecks its
+	// checks ("pass", "pending", "fail") while it is open: what the status
+	// page and the lobby row show.
+	PR       string `json:"pr,omitempty"`
+	PRURL    string `json:"pr_url,omitempty"`
+	PRState  string `json:"pr_state,omitempty"`
+	PRChecks string `json:"pr_checks,omitempty"`
 }
 
 // remoteDialog reports a published state whose screen is a picker.
@@ -481,6 +490,12 @@ func toRemoteSession(s swSession, queue int) remoteSession {
 		Closing:     s.Closing,
 		Queue:       queue,
 		Pane:        s.ClaudePane != "",
+		PR:          swPRText(s),
+		PRURL:       prURL(s.PRRepo, s.PRNumber),
+		PRState:     prStateWord(s.PRStatus, s.PRStatusKnown && s.PRNumber > 0),
+	}
+	if swPRChecks(s) != "" {
+		rs.PRChecks = s.PRStatus.Checks
 	}
 	if isHex6(s.Color) {
 		rs.Color = "#" + s.Color

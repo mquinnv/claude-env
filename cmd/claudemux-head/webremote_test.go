@@ -1213,6 +1213,36 @@ func TestToRemoteSession(t *testing.T) {
 	}
 }
 
+// The remote's rows carry the PR the status page shows: number, link, state
+// word, and checks only while the PR is open.
+func TestToRemoteSessionPR(t *testing.T) {
+	s := idleSession()
+	rs := toRemoteSession(s, 0)
+	b, _ := json.Marshal(rs)
+	if strings.Contains(string(b), `"pr`) {
+		t.Errorf("no PR, but JSON carries PR fields: %s", b)
+	}
+
+	s.PRRepo, s.PRNumber = "acme/app", 42
+	s.PRStatus, s.PRStatusKnown = PRStatus{State: "OPEN", Draft: true, Checks: prChecksFail}, true
+	rs = toRemoteSession(s, 0)
+	if rs.PR != "#42" || rs.PRURL != "https://github.com/acme/app/pull/42" || rs.PRState != "draft" || rs.PRChecks != "fail" {
+		t.Errorf("open draft PR = %+v", rs)
+	}
+
+	s.PRStatus = PRStatus{State: "MERGED", Checks: prChecksFail}
+	rs = toRemoteSession(s, 0)
+	if rs.PRState != "merged" || rs.PRChecks != "" {
+		t.Errorf("merged PR: state %q checks %q, want merged and no checks", rs.PRState, rs.PRChecks)
+	}
+
+	s.PRStatusKnown = false
+	rs = toRemoteSession(s, 0)
+	if rs.PR != "#42" || rs.PRState != "" || rs.PRChecks != "" {
+		t.Errorf("unknown status: %+v", rs)
+	}
+}
+
 func TestRemoteTokenRules(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Summary.APIKeyFile = t.TempDir() + "/env"

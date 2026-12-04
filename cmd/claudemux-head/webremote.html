@@ -16,6 +16,9 @@
   --text: #e6edf3; --dim: #8b98a8; --faint: #5c6876;
   --accent: #d97757; --accent-ink: #1a0f0a;
   --wait: #f2c14e; --busy: #58a6ff; --ok: #3fb950; --bad: #f85149; --defer: #39c5cf; --close: #e58fb4;
+  --pr: #3fb950; --pr-draft: #9198a1; --pr-merged: #a371f7; --pr-closed: #f85149; --pr-pending: #d29922;
+  /* Deferred reasons: the switchboard's bright cyan (#00d7ff). */
+  --defer-reason: #00d7ff;
   --chip: #212a35; --chip-line: #334050;
   --radius: 14px;
   --kb: 0px;
@@ -28,6 +31,8 @@
     --bg: #f6f7f9; --panel: #ffffff; --panel2: #f0f2f5; --line: #dde2e8;
     --text: #1b2129; --dim: #5b6775; --faint: #8b96a3;
     --accent: #c4623f; --accent-ink: #ffffff;
+    --pr: #1a7f37; --pr-draft: #59636e; --pr-merged: #8250df; --pr-closed: #cf222e; --pr-pending: #9a6700;
+    --defer-reason: #0a7f99;
     --wait: #a87400; --busy: #0969da; --ok: #1a7f37; --bad: #cf222e; --defer: #0b8a93; --close: #b3477a;
     --chip: #eef1f5; --chip-line: #d3dae2;
     color-scheme: light;
@@ -195,6 +200,29 @@ main {
 .row-main { flex: 1; min-width: 0; }
 .row-name { font-weight: 650; }
 .row-sub { color: var(--dim); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-sub.deferred, .defer-reason { color: var(--defer-reason); }
+.row-name { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.row-name .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+/* The session's PR, tinted by state as on the status page and lobby. */
+.prchip { color: var(--pr); font-size: 12px; font-weight: 700; flex: none; text-decoration: none; white-space: nowrap; }
+a.prchip:hover { text-decoration: underline; }
+.prchip.pr-draft { color: var(--pr-draft); }
+.prchip.pr-merged { color: var(--pr-merged); }
+.prchip.pr-closed { color: var(--pr-closed); }
+.prchip .ck-pass { color: var(--pr); }
+.prchip .ck-pending { color: var(--pr-pending); }
+.prchip .ck-fail { color: var(--pr-closed); }
+.side-filter { display: none; }
+.row.hit { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); }
+.help { padding: 18px 20px; }
+.help h2 { margin: 0 0 10px; font-size: 18px; }
+.help table { border-collapse: collapse; width: 100%; }
+.help td { padding: 5px 0; vertical-align: top; }
+.help td:first-child { white-space: nowrap; padding-right: 18px; }
+kbd {
+  font: 12px ui-monospace, Menlo, monospace; padding: 2px 6px; border-radius: 6px;
+  background: var(--chip); border: 1px solid var(--chip-line);
+}
 .group-label { font-size: 12px; font-weight: 700; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; margin: 16px 2px 8px; }
 .sheet {
   position: fixed; inset: 0; z-index: 40; background: var(--bg);
@@ -292,27 +320,39 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
 /* ---------- wide (desktop): sidebar | center | screen ---------- */
 #sidebar { display: none; }
 .kbd-hint { display: none; }
+.kbd-only { display: none; }
 @media (min-width: 1200px) {
   :root {
-    --side-w: 280px; --screen-w: clamp(420px, 38vw, 720px);
+    --side-w: clamp(320px, 22vw, 400px); --screen-w: clamp(420px, 36vw, 720px);
     /* The center column's edges, for the fixed composer and toast. Once the
-       window is wider than the grid (760 + 24 + screen), main centers it and
+       window is wider than the grid (680 + 24 + screen), main centers it and
        half the spare room sits on each side; without it the composer runs
        under the screen. */
-    --center-free: max(0px, (100vw - var(--side-w) - 32px - 784px - var(--screen-w)) / 2);
+    --center-free: max(0px, (100vw - var(--side-w) - 32px - 704px - var(--screen-w)) / 2);
     --center-l: calc(var(--side-w) + var(--center-free));
     --center-r: calc(var(--screen-w) + 24px + var(--center-free));
   }
   #sidebar {
     display: block; position: fixed; top: var(--head-h, 53px); left: 0; bottom: 0; width: var(--side-w);
     overflow-y: auto; -webkit-overflow-scrolling: touch; z-index: 10;
-    padding: 4px 12px 16px; border-right: 1px solid var(--line); background: var(--bg);
+    padding: 0 10px 16px; border-right: 1px solid var(--line); background: var(--bg);
   }
+  /* Compact rows: more of the fleet fits, long names stay on one line. */
+  #sidebar .row { padding: 9px 10px; gap: 8px; margin-bottom: 6px; }
+  #sidebar .row .pill { font-size: 11px; padding: 3px 7px; }
+  .side-filter {
+    display: block; position: sticky; top: 0; z-index: 1; background: var(--bg); padding: 10px 0 2px;
+  }
+  .side-filter input {
+    width: 100%; font: 14px -apple-system, system-ui, sans-serif; padding: 8px 10px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text); outline: none;
+  }
+  .side-filter input:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)); }
   #sidebar .group-label:first-child { margin-top: 10px; }
   .row.current { border-color: var(--accent); background: var(--panel2); }
   main {
     max-width: none; margin-left: var(--side-w);
-    display: grid; grid-template-columns: minmax(0, 760px) var(--screen-w);
+    display: grid; grid-template-columns: minmax(0, 680px) var(--screen-w);
     column-gap: 24px; align-items: start; justify-content: center;
   }
   main > * { grid-column: 1; }
@@ -324,7 +364,7 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   .screen, .screen.tall { max-height: calc(100vh - var(--head-h, 53px) - 80px); font-size: 12.5px; }
   .screen-toggle { display: none; }
   .composer { left: var(--center-l); right: var(--center-r); }
-  .composer-inner { max-width: 760px; }
+  .composer-inner { max-width: 680px; }
   #listBtn { display: none; }
   #newSheet {
     inset: 8vh auto auto 50%; transform: translateX(-50%);
@@ -345,6 +385,7 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   /* A long unbroken label (a path) must wrap inside its cell, not spill. */
   .opt { min-width: 0; }
   .opt > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+  .kbd-only:not(.hidden) { display: inline-flex; }
   .kbd-hint { display: block; color: var(--faint); font-size: 12px; margin: 4px 2px 12px; }
   /* Alone in the grid, the empty state spans both columns so it centers. */
   .empty { grid-column: 1 / -1; }
@@ -362,7 +403,10 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   <button class="hbtn" id="listBtn" aria-label="All sessions">☰</button>
 </header>
 
-<aside id="sidebar" class="hidden"></aside>
+<aside id="sidebar" class="hidden">
+  <div class="side-filter"><input id="sideFilter" type="search" placeholder="Search sessions  ⌘F" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+  <div id="sideList"></div>
+</aside>
 
 <main id="main"></main>
 
@@ -373,6 +417,7 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
       <button class="act" id="deferBtn">Defer</button>
       <button class="act" id="escBtn">Esc</button>
       <button class="act hidden" id="queueBtn">Back to queue</button>
+      <button class="act kbd-only" id="helpBtn" title="Keyboard shortcuts (?)">?</button>
     </div>
     <div class="target" id="target"></div>
     <div class="inputrow">
@@ -895,12 +940,33 @@ function apiBanner(m) {
   if (S.online && S.apiError) m.append(el('div', 'banner', S.apiError));
 }
 
+// The session's PR as "#N" tinted by state, plus the checks glyph while it
+// is open; linked when its repo is known. null when it has none.
+const PR_CHECKS = { pass: ['✓', 'checks pass'], pending: ['●', 'checks running'], fail: ['✗', 'checks failing'] };
+function prChip(s, link) {
+  if (!s.pr) return null;
+  const a = el(link && s.pr_url ? 'a' : 'span', 'prchip' + (s.pr_state ? ' pr-' + s.pr_state : ''), s.pr);
+  if (link && s.pr_url) { a.href = s.pr_url; a.target = '_blank'; a.rel = 'noopener'; }
+  const ck = PR_CHECKS[s.pr_checks];
+  if (ck) a.append(el('span', 'ck-' + s.pr_checks, ' ' + ck[0]));
+  const tip = [s.pr_state, ck && ck[1]].filter(Boolean).join(', ');
+  if (tip) a.title = s.pr + ': ' + tip;
+  return a;
+}
+
 function sessionRow(s) {
   const r = el('button', 'row');
   r.append(swatch(s.color));
   const mid = el('div', 'row-main');
-  mid.append(el('div', 'row-name', (s.emoji ? s.emoji + ' ' : '') + s.name));
-  mid.append(el('div', 'row-sub', s.deferred && s.defer_reason ? '⏸ ' + s.defer_reason : (s.summary || s.topic || s.prompt || '')));
+  const nm = el('div', 'row-name');
+  nm.append(el('span', 'nm', (s.emoji ? s.emoji + ' ' : '') + s.name));
+  // Not a link inside the row button (nested interactive); o opens it.
+  const pc = prChip(s, false);
+  if (pc) nm.append(pc);
+  nm.title = s.name;
+  mid.append(nm);
+  const why = s.deferred && s.defer_reason;
+  mid.append(el('div', 'row-sub' + (why ? ' deferred' : ''), why ? '⏸ ' + s.defer_reason : (s.summary || s.topic || s.prompt || '')));
   r.append(mid);
   r.append(el('span', 'pill ' + stateClass(s), s.queue ? '#' + s.queue + ' ' + stateText(s) : stateText(s)));
   r.dataset.name = s.name;
@@ -977,7 +1043,10 @@ function renderDetail() {
   const head = el('div', 'sess-head');
   head.append(swatch(ds.color));
   const t = el('div', 'sess-title');
-  t.append(el('div', 'sess-name', (ds.emoji ? ds.emoji + ' ' : '') + ds.name));
+  const sn = el('div', 'sess-name', (ds.emoji ? ds.emoji + ' ' : '') + ds.name);
+  const dpc = prChip(ds, true);
+  if (dpc) { dpc.style.marginLeft = '8px'; dpc.style.fontSize = '14px'; sn.append(dpc); }
+  t.append(sn);
   if (ds.description) t.append(el('div', 'sess-desc', ds.description));
   head.append(t);
   head.append(el('span', 'pill ' + stateClass(ds), stateText(ds)));
@@ -1000,7 +1069,7 @@ function renderDetail() {
   if (ds.since) facts.append(el('span', null, ago(ds.since)));
   if (ds.context_pct != null) facts.append(el('span', null, 'ctx ' + ds.context_pct + '%'));
   if (ds.model) facts.append(el('span', null, ds.model));
-  if (ds.deferred) facts.append(el('span', null, '⏸ deferred' + (ds.defer_reason ? ': ' + ds.defer_reason : '')));
+  if (ds.deferred) facts.append(el('span', 'defer-reason', '⏸ deferred' + (ds.defer_reason ? ': ' + ds.defer_reason : '')));
   if (S.pinned) facts.append(el('span', null, '📌 opened from list'));
   if (facts.childNodes.length) meta.append(facts);
   card.append(meta);
@@ -1012,7 +1081,7 @@ function renderDetail() {
   // so it stays above the fold.
   const appendKbdHint = () => {
     if (WIDE.matches && (ds.waiting || ds.dialog)) {
-      m.append(el('div', 'kbd-hint', '1–9 choose · j/k next/prev · s skip · d defer · / reply · n new'));
+      m.append(el('div', 'kbd-hint', '1–9 choose · j/k next/prev · s skip · d defer · / reply · ⌘F search · ? help'));
     }
   };
   if (!(ds.dialog && (fc && fc.options || []).some(o => o.n >= 1 && o.n <= 9))) appendKbdHint();
@@ -1211,14 +1280,25 @@ function sessionGroups() {
     ['Closing', S.sessions.filter(s => s.closing && !s.deferred && !s.queue)],
   ];
 }
-function fillSessionList(list) {
+// sideQuery filters the wide sidebar (⌘F); the phone sheet ignores it.
+let sideQuery = '';
+function matchesQuery(s, q) {
+  if (!q) return true;
+  return [s.name, s.topic, s.summary, s.description, s.pr, s.defer_reason, s.prompt]
+    .some(v => v && v.toLowerCase().includes(q));
+}
+function fillSessionList(list, q) {
   list.textContent = '';
-  sessionGroups().forEach(([label, rows]) => {
+  let shown = 0;
+  sessionGroups().forEach(([label, all]) => {
+    const rows = all.filter(s => matchesQuery(s, q));
+    shown += rows.length;
     if (!rows.length) return;
     list.append(el('div', 'group-label', label + ' · ' + rows.length));
     rows.forEach(s => list.append(sessionRow(s)));
   });
   if (!S.sessions.length) list.append(el('div', 'note', 'No sessions.'));
+  else if (q && !shown) list.append(el('div', 'note', 'No sessions match “' + q + '”.'));
 }
 function renderSheet() { fillSessionList($('sheetList')); }
 // The always-visible list in wide mode; the same rows as the sheet.
@@ -1226,14 +1306,16 @@ function renderSheet() { fillSessionList($('sheetList')); }
 // clicks that straddled it and would reset keyboard navigation.
 let sidebarSig = null;
 function renderSidebar() {
-  const side = $('sidebar');
-  const sig = JSON.stringify([S.current, S.sessions.length, sessionGroups().map(([label, rows]) => [label, rows.map(s =>
-    [s.name, s.emoji, s.color, stateText(s), stateClass(s), s.queue, !!s.deferred, s.defer_reason, s.summary, s.topic, s.prompt])])]);
-  if (sig === sidebarSig && side.childNodes.length) return;
+  const side = $('sidebar'), list = $('sideList');
+  const sig = JSON.stringify([S.current, sideQuery, S.sessions.length, sessionGroups().map(([label, rows]) => [label, rows.map(s =>
+    [s.name, s.emoji, s.color, stateText(s), stateClass(s), s.queue, !!s.deferred, s.defer_reason, s.summary, s.topic, s.prompt,
+     s.pr, s.pr_state, s.pr_checks])])]);
+  if (sig === sidebarSig && list.childNodes.length) return;
   sidebarSig = sig;
   const y = side.scrollTop;
-  fillSessionList(side);
+  fillSessionList(list, sideQuery);
   side.scrollTop = y;
+  markSideHit();
 }
 function closeSheet() { $('sheet').classList.add('hidden'); }
 $('listBtn').onclick = () => { renderSheet(); $('sheet').classList.remove('hidden'); };
@@ -1608,8 +1690,89 @@ if (window.visualViewport) {
 // ---------- keyboard shortcuts (wide only) ----------
 // Each shortcut clicks the button it stands for, so it shares that
 // button's path (undo window, confirms, toasts).
+// The rows the sidebar filter currently shows, in order.
+function sideRows() { return Array.from($('sideList').querySelectorAll('.row[data-name]')); }
+// While filtering, the first match is marked: Enter opens it.
+function markSideHit() {
+  sideRows().forEach((r, i) => r.classList.toggle('hit', !!sideQuery && i === 0));
+}
+function focusSideFilter() { const f = $('sideFilter'); f.focus(); f.select(); }
+function clearSideFilter() { $('sideFilter').value = ''; sideQuery = ''; renderSidebar(); }
+$('sideFilter').addEventListener('input', () => {
+  sideQuery = $('sideFilter').value.trim().toLowerCase();
+  renderSidebar();
+});
+$('sideFilter').addEventListener('keydown', e => {
+  if (e.isComposing) return;
+  if (e.key === 'Enter') {
+    const r = sideRows()[0];
+    if (r) { e.preventDefault(); const n = r.dataset.name; clearSideFilter(); $('sideFilter').blur(); openSession(n); }
+  } else if (e.key === 'Escape') {
+    e.preventDefault(); clearSideFilter(); $('sideFilter').blur();
+  } else if (e.key === 'ArrowDown') {
+    const r = sideRows()[0]; if (r) { e.preventDefault(); r.focus(); }
+  }
+});
+// Arrow keys walk the sidebar rows once one has focus (after ↓ from search).
+$('sidebar').addEventListener('keydown', e => {
+  if (!(e.target instanceof Element) || !e.target.matches('.row')) return;
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const rows = sideRows(), i = rows.indexOf(e.target);
+  const to = e.key === 'ArrowDown' ? rows[i + 1] : (i > 0 ? rows[i - 1] : $('sideFilter'));
+  if (to) { e.preventDefault(); to.focus(); }
+});
+
+// [keys, what]; keys alternatives are separate entries.
+const HELP = [
+  [['⌘F', '⌘K'], 'Search sessions: Enter opens the first match, ↓ walks the results, Esc clears'],
+  [['⌘N', 'n'], 'New session (a browser may keep ⌘N for a new window; n always works)'],
+  [['1–9'], 'Choose an option in the open question'],
+  [['j', 'k'], 'Next / previous session in the list'],
+  [['s'], 'Skip to the next waiting session (when pinned: back to the queue)'],
+  [['d'], 'Defer this session'],
+  [['/', 'r'], 'Reply: focus the message box (Esc leaves it)'],
+  [['o'], 'Open this session’s pull request'],
+  [['Esc'], 'Dismiss the open question / close a dialog'],
+  [['?'], 'This help'],
+];
+function showHelp() {
+  const host = $('confirmHost');
+  host.textContent = '';
+  const back = el('div', 'confirm-back');
+  const box = el('div', 'confirm help');
+  box.append(el('h2', null, 'Keyboard shortcuts'));
+  const tb = el('table');
+  HELP.forEach(([keys, what]) => {
+    const tr = el('tr');
+    const kt = el('td');
+    keys.forEach((k, i) => { if (i) kt.append(document.createTextNode(' ')); kt.append(el('kbd', null, k)); });
+    tr.append(kt, el('td', null, what));
+    tb.append(tr);
+  });
+  box.append(tb);
+  const ok = el('button', 'act primary', 'Close');
+  ok.style.marginTop = '14px';
+  ok.onclick = () => { host.textContent = ''; };
+  box.append(ok);
+  back.onclick = e => { if (e.target === back) host.textContent = ''; };
+  back.append(box);
+  host.append(back);
+}
+$('helpBtn').onclick = showHelp;
+
 function onShortcut(e) {
   if (!WIDE.matches || !token) return;
+  // ⌘/Ctrl chords work even from a text box. The browser may keep ⌘N for
+  // itself (Chrome does outside an installed app); n is the fallback.
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && !e.isComposing) {
+    const k = e.key.toLowerCase();
+    if (k === 'f' || k === 'k') {
+      if (!$('newSheet').classList.contains('hidden') || $('confirmHost').childNodes.length) return;
+      e.preventDefault(); focusSideFilter(); return;
+    }
+    if (k === 'n') { e.preventDefault(); $('confirmHost').textContent = ''; openNewSheet(); return; }
+    return;
+  }
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
   if (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable]')) return;
   if (e.key === 'Escape') {
@@ -1645,6 +1808,11 @@ function onShortcut(e) {
     $('input').focus();
   } else if (k === 'n') {
     openNewSheet();
+  } else if (k === '?') {
+    showHelp();
+  } else if (k === 'o') {
+    const cur = byName(S.current);
+    if (cur && cur.pr_url) window.open(cur.pr_url, '_blank', 'noopener'); else done = false;
   } else done = false;
   if (done) e.preventDefault();
 }

@@ -39,8 +39,17 @@ func TestRemotePreviewServer(t *testing.T) {
 	old := mk("old-spike", "Idle", "%5")
 	old.Deferred = true
 	old.DeferReason = "waiting on the schema review"
+	withPR := func(s *swSession, n int, st PRStatus) {
+		s.PRRepo, s.PRNumber, s.PRStatus, s.PRStatusKnown = "acme/app", n, st, true
+	}
+	withPR(&api, 101, PRStatus{State: "OPEN", Checks: prChecksPass})
+	withPR(&schema, 102, PRStatus{State: "OPEN", Draft: true, Checks: prChecksPending})
+	withPR(&build, 103, PRStatus{State: "OPEN", Checks: prChecksFail})
+	withPR(&old, 99, PRStatus{State: "MERGED"})
+	long := mk("crm-901-softphone-hold-call-waiting", "Idle", "%6")
+	withPR(&long, 1085, PRStatus{State: "CLOSED"})
 
-	fleet := testFleet(api, schema, docsS, build, old)
+	fleet := testFleet(api, schema, docsS, build, old, long)
 	_, ft, h := newTestRemote(t, fleet, &fakeSuggester{out: []remoteSuggestion{
 		{Label: "Continue", Text: "Continue with the plan"},
 		{Label: "Hold", Text: "No, stop and wait for me"},
@@ -50,6 +59,7 @@ func TestRemotePreviewServer(t *testing.T) {
 	ft.screens["%3"] = docs
 	ft.screens["%4"] = "● Running the build...\n"
 	ft.screens["%5"] = idleScreen("")
+	ft.screens["%6"] = idleScreen("")
 
 	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.RemoteAddr = "127.0.0.1:5555"

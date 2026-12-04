@@ -391,11 +391,23 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   }
   main > * { grid-column: 1; }
   body.no-token main { display: block; max-width: 640px; margin: 0 auto; }
-  .screen-card {
-    grid-column: 2; grid-row: 1 / span 50; margin-top: 0;
+  /* The right column is "why": the context excerpt over the screen, both
+     sticky beside the decision. The excerpt takes at most 45%. */
+  .right-col {
+    grid-column: 2; grid-row: 1 / span 50;
     position: sticky; top: calc(var(--head-h, 53px) + 12px);
+    /* A definite height, so the excerpt's 45% resolves; the cards inside
+       keep their content height, and the rest of the column is empty. */
+    height: calc(100vh - var(--head-h, 53px) - 24px);
+    display: flex; flex-direction: column; gap: 12px; min-height: 0;
   }
-  .screen, .screen.tall { max-height: calc(100vh - var(--head-h, 53px) - 80px); font-size: 12.5px; }
+  .screen-card { margin-top: 0; display: flex; flex-direction: column; min-height: 0; flex: 0 1 auto; }
+  .screen, .screen.tall { max-height: calc(100vh - var(--head-h, 53px) - 80px); min-height: 0; font-size: 12.5px; }
+  .right-col .context {
+    margin: 0; flex: 0 1 auto; max-height: 45%; min-height: 0;
+    display: flex; flex-direction: column; background: var(--panel2);
+  }
+  .right-col .ctx-body { max-height: none; flex: 1 1 auto; min-height: 0; margin: 0; padding: 10px 12px; border: 0; }
   .screen-toggle { display: none; }
   .composer { left: var(--center-l); right: var(--center-r); }
   .composer-inner { max-width: 680px; }
@@ -416,8 +428,6 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   .focus-text { font-size: 17px; }
   .focus.permit .focus-text, .focus.plan .focus-text { font-size: 14px; }
   .opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
-  /* The excerpt is always open here (renderContext adds no toggle row). */
-  .ctx-body { margin-top: 0; }
   /* A long unbroken label (a path) must wrap inside its cell, not spill. */
   .opt { min-width: 0; }
   .opt > span:last-child { min-width: 0; overflow-wrap: anywhere; }
@@ -1136,8 +1146,14 @@ function renderContext(ds, d) {
       body.append(chip);
     } else body.append(ctxTextItem(text));
   });
-  // Phone: a collapsed row that opens on tap. Wide: always open, no row.
-  if (wide) node.classList.add('open');
+  // Phone: a collapsed row that opens on tap. Wide: always open, with a
+  // header bar like the screen's.
+  if (wide) {
+    node.classList.add('open', 'card');
+    const bar = el('div', 'screen-bar');
+    bar.append(el('span', null, 'Since your last message'));
+    node.append(bar);
+  }
   else {
     const tog = el('button', 'ctx-toggle');
     tog.append(el('span', 'ctx-caret', '▸'), el('span', null, 'Context · ' + steps + (steps === 1 ? ' step' : ' steps')));
@@ -1162,6 +1178,20 @@ function renderContext(ds, d) {
   CTX.scroll = live && !atBottom ? top : 'bottom';
   CTX.node = node; CTX.body = body; CTX.name = ds.name; CTX.sig = sig;
   return node;
+}
+
+// rightCol is the wide layout's right column, kept across renders.
+let RIGHT = null;
+function rightCol() {
+  if (!RIGHT) RIGHT = el('div', 'right-col');
+  return RIGHT;
+}
+
+// syncChildren makes parent's children exactly nodes, in order, moving only
+// what is out of place.
+function syncChildren(parent, nodes) {
+  Array.from(parent.children).forEach(c => { if (!nodes.includes(c)) c.remove(); });
+  nodes.forEach((n, i) => { if (parent.children[i] !== n) parent.insertBefore(n, parent.children[i] || null); });
 }
 
 // ctxSettle restores the excerpt's scroll once it is back in the page
@@ -1212,9 +1242,11 @@ function renderDetail() {
   head.append(el('span', 'pill ' + stateClass(ds), stateText(ds)));
   card.append(head);
 
-  // Why it's asking: what happened since your last prompt.
+  // Why it's asking: what happened since your last prompt. Phone: a row in
+  // the card above the focus. Wide: the top of the right column (below).
+  const wide = WIDE.matches;
   const cxNode = renderContext(ds, d);
-  if (cxNode) card.append(cxNode);
+  if (cxNode && !wide) card.append(cxNode);
 
   // What it wants from you, first: the open question, or its last message.
   const fc = d && d.focus;
@@ -1337,15 +1369,17 @@ function renderDetail() {
   }
 
   // The terminal itself goes last: the replies above are what you came
-  // for, and the screen is there to check them against.
-  let keep = null;
+  // for, and the screen is there to check them against. Wide: it lives in
+  // the kept right column (RIGHT), under the excerpt.
+  const host = wide ? rightCol() : main;
+  let keep = null, screenNode = null;
   if (d && d.screen_error) {
     const sc = el('div', 'card screen-card');
     sc.append(el('div', 'note bad', 'Couldn’t read the terminal: ' + d.screen_error));
-    m.append(sc);
+    if (wide) screenNode = sc; else m.append(sc);
   } else if (d && d.screen) {
     // Reuse the live card for the same session; a new one otherwise.
-    const reuse = SCR.card && SCR.card.isConnected && SCR.card.parentNode === main && SCR.name === s.name;
+    const reuse = SCR.card && SCR.card.isConnected && SCR.card.parentNode === host && SCR.name === s.name;
     if (!reuse) makeScreenCard();
     const pre = SCR.pre;
     SCR.tog.textContent = S.screenTall ? 'Less' : 'More';
@@ -1360,11 +1394,20 @@ function renderDetail() {
       if (reuse) pre.scrollTop = atBottom ? pre.scrollHeight : top;
       else requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
     }
-    if (reuse) keep = SCR.card; else m.append(SCR.card);
+    if (wide) screenNode = SCR.card;
+    else if (reuse) keep = SCR.card;
+    else m.append(SCR.card);
+  }
+  if (wide) {
+    // The right column is "why": the excerpt over the screen. Nodes already
+    // in place stay put, so their scroll is never disturbed.
+    syncChildren(host, [cxNode, screenNode].filter(Boolean));
+    if (host.parentNode === main) keep = host; else m.append(host);
   }
 
-  // Swap: drop everything but the kept screen card, put the new content
-  // above it, then hold the window where it was.
+  // Swap: drop everything but the kept node (the screen card, or the wide
+  // right column), put the new content above it, then hold the window where
+  // it was.
   Array.from(main.childNodes).forEach(n => { if (n !== keep) n.remove(); });
   main.insertBefore(m, keep);
   ctxSettle();

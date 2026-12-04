@@ -106,7 +106,7 @@ the terminal.
   - A `text` item is pre-wrap. Fenced ``` blocks are split out and rendered monospace.
   - A `tool` item is a compact chip: tool name in bold, then the label, in monospace and ellipsized.
   - When `truncated` is set, a leading faint line reads "Earlier activity not shown".
-- **Wide mode.** The block is expanded. It has a max-height of about 45vh with its own scroll, pinned to the bottom when new items arrive, unless the user has scrolled up (the same follow-the-bottom rule as the screen).
+- **Wide mode.** The block sits above the screen in the right column, so the right column holds the "why" and the center column holds the decision exactly as before. The block is expanded, with a "Since your last message" bar, and it takes up to 45% of the column with its own scroll. It is pinned to the bottom when new items arrive, unless the user has scrolled up (the same follow-the-bottom rule as the screen). The screen takes the rest of the column, or all of it when there's no excerpt. Both cards are kept across re-renders, so their scroll survives polls. (Placing it above the focus card in the center column was tried first. It pushed the Answer options below the fold at 1440x900 at any useful height.)
 - **Phone.** The block is a collapsed `<details>`-style row, "Context · N steps". It is collapsed by default, and its open state is kept per session while the session stays on screen.
 - **Re-renders.** The block is rebuilt only when the payload changes (compare a signature), so a scroll in it survives polls.
 

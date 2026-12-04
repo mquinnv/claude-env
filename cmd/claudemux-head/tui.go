@@ -194,6 +194,13 @@ type model struct {
 	// nothing.
 	publishedPR string
 
+	// prStatus is the last status fetched for the PR named by prStatusKey
+	// ("owner/repo#N", see prstatus.go). The chip uses it only while that key
+	// is still the session's PR, so a session that moves to a second PR never
+	// shows the first one's status against the new number.
+	prStatus    PRStatus
+	prStatusKey string
+
 	// sessionCwd is the latest cwd the *main* session recorded in its
 	// transcript (last non-sidechain entry's cwd), recomputed from the event
 	// ring each poll. It — not tmux's pane cwd — drives the worktree chip: the
@@ -1066,7 +1073,12 @@ func (m model) Init() tea.Cmd {
 	// first poll lands, so usageMaySpawn says no. That is the right answer
 	// anyway — a fleet coming up together would otherwise race to spawn before
 	// any of them knows whether it can render a meter line at all.
-	cmds := []tea.Cmd{m.pollData(), m.tick(), usageCmd(m.usageCachePath, m.claudeConfigDir, m.usageMaySpawn(time.Now()))}
+	cmds := []tea.Cmd{m.pollData(), m.tick(), usageCmd(m.usageCachePath, m.claudeConfigDir, m.usageMaySpawn(time.Now())), prStatusTickCmd()}
+	// The PR status loop, like the usage loop, reschedules itself (prTickMsg);
+	// a transcript that already links a PR gets its status now, not a tick in.
+	if c := prStatusCmd(m.currentPR()); c != nil {
+		cmds = append(cmds, c)
+	}
 	// The project color is static for the life of a session, so it is published
 	// once here rather than from the per-tick publish path.
 	if c := publishColorCmd(m.selfPane, m.workDir); c != nil {
@@ -2139,6 +2151,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.creditsLoading = false
 		m.creditCheckedAt = creditReadStamp(msg.credits, time.Now())
 		return m, nil
+	case prTickMsg:
+		// A file read most ticks; sharedPRStatus decides when gh runs.
+		return m, tea.Batch(prStatusCmd(m.currentPR()), prStatusTickCmd())
+
+	case prStatusMsg:
+		m.prStatus, m.prStatusKey = msg.status, msg.key
+		return m, nil
+
 	case usageTickMsg:
 		// The tick itself never stops: it is a file read, and it is how a pane
 		// picks up rows another pane fetched. Whether it may also SPAWN is the
@@ -2502,6 +2522,9 @@ func renderStatusbar(m model, now time.Time, chip string) string {
 	if c := m.deferChipText(); c != "" {
 		leftParts = append(leftParts, c)
 	}
+	if c := m.prChipText(); c != "" {
+		leftParts = append(leftParts, c)
+	}
 	if chip == noWorktreeWarning {
 		// No glyph: this message is about having NO worktree, and the branch
 		// chip below still renders beside it.
@@ -2815,6 +2838,12 @@ func renderStateLine(m model, now time.Time) string {
 	}
 	if b := breadcrumbText(m.lineage, m.projectEmoji, m.projectName, m.sessionName); b != "" {
 		parts = append(parts, b)
+	}
+	// The PR follows the breadcrumb, as it follows the name in the lobby: it
+	// identifies the work. It sits with the text that never shrinks, ahead of
+	// the branch/worktree chips, which give way first as the pane narrows.
+	if c := m.prChipText(); c != "" {
+		parts = append(parts, c)
 	}
 
 	chip := m.worktreeChip()

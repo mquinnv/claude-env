@@ -291,6 +291,7 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
 }
 /* ---------- wide (desktop): sidebar | center | screen ---------- */
 #sidebar { display: none; }
+.kbd-hint { display: none; }
 @media (min-width: 1100px) {
   :root {
     --side-w: 280px; --screen-w: clamp(420px, 38vw, 720px);
@@ -335,6 +336,18 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   .toast { left: var(--center-l); right: var(--center-r); margin: 0 auto; }
   .confirm-back { align-items: center; justify-content: center; }
   .confirm { max-width: 480px; border-radius: 20px; border: 1px solid var(--line); }
+  /* The decision gets the room: bigger question, options in a grid. */
+  .focus { padding: 16px; }
+  .focus-label { font-size: 13px; color: var(--accent); }
+  .focus-text { font-size: 17px; }
+  .focus.permit .focus-text, .focus.plan .focus-text { font-size: 14px; }
+  .opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+  /* A long unbroken label (a path) must wrap inside its cell, not spill. */
+  .opt { min-width: 0; }
+  .opt > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+  .kbd-hint { display: block; color: var(--faint); font-size: 12px; margin: 4px 2px 12px; }
+  /* Alone in the grid, the empty state spans both columns so it centers. */
+  .empty { grid-column: 1 / -1; }
 }
 </style>
 </head>
@@ -1044,6 +1057,7 @@ function renderDetail() {
       rows.forEach(o => {
         const k = String(o.n);
         const b = el('button', 'opt');
+        b.dataset.key = k;
         b.append(el('span', 'keynum', k), el('span', null, o.label));
         b.onclick = () => sendWithUndo('Pressing ' + k + ' (' + o.label + ') in ' + ds.name, () => doKey(ds.name, ds.episode, k, true));
         opts.append(b);
@@ -1053,6 +1067,7 @@ function renderDetail() {
     const keys = el('div', 'keys');
     if (!rows.length) ['1', '2', '3', '4'].forEach(k => {
       const b = el('button', 'key', k);
+      b.dataset.key = k;
       b.onclick = () => sendWithUndo('Pressing ' + k + ' in ' + ds.name, () => doKey(ds.name, ds.episode, k, true));
       keys.append(b);
     });
@@ -1062,6 +1077,10 @@ function renderDetail() {
       keys.append(b);
     });
     m.append(keys);
+  }
+  // Wide only: what the keyboard does here (the handler is onShortcut).
+  if (WIDE.matches && (ds.waiting || ds.dialog)) {
+    m.append(el('div', 'kbd-hint', '1–9 choose · j/k next/prev · s skip · d defer · / reply · n new'));
   }
 
   // Fixed replies: always available while waiting at a prompt.
@@ -1117,6 +1136,7 @@ function suggestionChip(s, it) {
   const wrap = el('div', 'sugg' + (it.key ? ' key-sugg' : ''));
   const send = el('button', 'sugg-send');
   if (it.key) {
+    send.dataset.key = it.key;
     send.append(el('span', 'keynum', it.key), el('span', 'sugg-label', it.label));
     send.onclick = () => sendWithUndo('Choosing ' + it.key + ' · ' + it.label, () => doKey(s.name, s.episode, it.key, true));
     wrap.append(send);
@@ -1195,8 +1215,15 @@ function fillSessionList(list) {
 }
 function renderSheet() { fillSessionList($('sheetList')); }
 // The always-visible list in wide mode; the same rows as the sheet.
+// Rebuilt only when what it shows changes: a rebuild on every poll dropped
+// clicks that straddled it and would reset keyboard navigation.
+let sidebarSig = null;
 function renderSidebar() {
   const side = $('sidebar');
+  const sig = JSON.stringify([S.current, S.sessions.length, sessionGroups().map(([label, rows]) => [label, rows.map(s =>
+    [s.name, s.emoji, s.color, stateText(s), stateClass(s), s.queue, !!s.deferred, s.defer_reason, s.summary, s.topic, s.prompt])])]);
+  if (sig === sidebarSig && side.childNodes.length) return;
+  sidebarSig = sig;
   const y = side.scrollTop;
   fillSessionList(side);
   side.scrollTop = y;
@@ -1482,6 +1509,8 @@ input.addEventListener('input', autosize);
 // keyboard's Shift+Return makes a newline.
 input.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendTyped(); }
+  // Wide: Esc leaves the box (back to shortcuts); it never reaches the session.
+  else if (e.key === 'Escape' && WIDE.matches) { e.preventDefault(); input.blur(); }
 });
 $('sendBtn').onclick = sendTyped;
 // Keep focus in the textarea when the send button is tapped, so the
@@ -1568,6 +1597,41 @@ if (window.visualViewport) {
   vv.addEventListener('scroll', onVV);
   onVV();
 }
+
+// ---------- keyboard shortcuts (wide only) ----------
+// Each shortcut clicks the button it stands for, so it shares that
+// button's path (undo window, confirms, toasts).
+function onShortcut(e) {
+  if (!WIDE.matches || !token) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+  if (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable]')) return;
+  if (!$('sheet').classList.contains('hidden') || !$('newSheet').classList.contains('hidden')) return;
+  if ($('confirmHost').childNodes.length) return;
+  const k = e.key;
+  let done = true;
+  if (/^[1-9]$/.test(k)) {
+    const b = $('main').querySelector('[data-key="' + k + '"]');
+    if (b) b.click(); else done = false;
+  } else if (k === 'j' || k === 'ArrowDown' || k === 'k' || k === 'ArrowUp') {
+    const rows = Array.from($('sidebar').querySelectorAll('.row[data-name]'));
+    const i = rows.findIndex(r => r.dataset.name === S.current);
+    const next = k === 'j' || k === 'ArrowDown';
+    const to = i < 0 ? (next ? rows[0] : null) : rows[next ? i + 1 : i - 1];
+    if (to) openSession(to.dataset.name); else done = false;
+  } else if (k === 's') {
+    if (!$('skipBtn').classList.contains('hidden')) $('skipBtn').click(); else done = false;
+  } else if (k === 'd') {
+    $('deferBtn').click();
+  } else if (k === 'Escape') {
+    if (!$('escBtn').classList.contains('hidden')) $('escBtn').click(); else done = false;
+  } else if (k === '/' || k === 'r') {
+    $('input').focus();
+  } else if (k === 'n') {
+    openNewSheet();
+  } else done = false;
+  if (done) e.preventDefault();
+}
+document.addEventListener('keydown', onShortcut);
 
 // ---------- wide layout (desktop) ----------
 // The layout itself is CSS; JS only measures the header (the sidebar and

@@ -106,6 +106,10 @@ type Event struct {
 	// delivered user turn only follows when the session next runs. Empty for
 	// every other event type.
 	QueueText string
+	// QueueOp is the `operation` of a queue-operation event: enqueue, dequeue,
+	// remove or popAll. Replaying them in order yields what is still waiting
+	// in the queue — see remoteQueued. Empty for every other event type.
+	QueueOp string
 	// BgTaskID and BgAgentID are the harness's own record that this entry's
 	// tool_result STARTED background work — a background shell and an async
 	// agent respectively. They come from the top-level `toolUseResult`, a
@@ -364,6 +368,7 @@ func parseEvent(line string) (Event, bool) {
 		IsCompact   bool            `json:"isCompactSummary"`
 		Message     json.RawMessage `json:"message"`
 		Content     json.RawMessage `json:"content"`    // top level; queue-operation only
+		Operation   string          `json:"operation"`  // top level; queue-operation only
 		LastPrompt  string          `json:"lastPrompt"` // present on type=last-prompt events
 		// ToolUseResult is the harness's structured record of what a tool
 		// actually did, written beside `message` rather than inside it. Raw
@@ -393,6 +398,7 @@ func parseEvent(line string) (Event, bool) {
 
 	if raw.Type == "queue-operation" {
 		ev.QueueText = flattenText(raw.Content)
+		ev.QueueOp = raw.Operation
 	}
 
 	if raw.Type == "continued-in" {

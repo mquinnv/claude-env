@@ -269,6 +269,17 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
 .confirm-btns { display: flex; flex-direction: column; gap: 8px; }
 .cbtn { height: 50px; border-radius: 14px; font-weight: 700; background: var(--chip); border: 1px solid var(--chip-line); }
 .cbtn.go { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+/* The defer-reason sheet rides above the iOS keyboard like the composer. */
+.confirm-back.lift { bottom: var(--kb); }
+.reason-input {
+  width: 100%; font: 16px -apple-system, system-ui, sans-serif; /* 16px: iOS won't zoom */
+  padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); margin: 0 0 6px; outline: none; resize: none;
+}
+.reason-input:focus { border-color: color-mix(in srgb, var(--defer) 70%, var(--line)); }
+.reason-meta { display: flex; gap: 8px; font-size: 12px; color: var(--dim); margin-bottom: 14px; min-height: 16px; }
+.reason-meta .reason-err { flex: 1; color: var(--bad); font-weight: 600; }
+.reason-meta .reason-count { margin-left: auto; }
 
 /* ---------- setup ---------- */
 .setup { padding: 40px 4px; }
@@ -1340,6 +1351,57 @@ function confirmSheet(title, body, goLabel, onGo) {
   btns.append(go, no); c.append(btns); back.append(c); host.append(back);
 }
 
+// reasonSheet asks for a defer reason. It opens prefilled with whatever
+// is in the composer (the old way to give one), keeps the typed reason on
+// a failed save so it can be shortened, and closes only when onGo
+// resolves to true. Return saves; the reason may be left empty.
+const DEFER_REASON_MAX = 200; // remoteDeferReasonMaxRunes in webremote.go
+function reasonSheet(name, prefill, onGo) {
+  const host = $('confirmHost'); host.textContent = '';
+  const back = el('div', 'confirm-back lift');
+  const c = el('div', 'confirm');
+  c.append(el('div', 'confirm-title', 'Defer ' + name),
+    el('div', 'confirm-body', 'Why are you parking it? Shown beside the DEFER badge.'));
+  const box = el('textarea', 'reason-input');
+  box.rows = 2; box.placeholder = 'Reason (optional)';
+  box.setAttribute('enterkeyhint', 'done'); box.setAttribute('autocapitalize', 'sentences');
+  box.value = prefill;
+  const meta = el('div', 'reason-meta');
+  const err = el('span', 'reason-err'); const count = el('span', 'reason-count');
+  meta.append(err, count);
+  const runes = () => [...box.value.trim()].length;
+  const recount = () => {
+    const n = runes();
+    count.textContent = n > DEFER_REASON_MAX - 40 ? n + '/' + DEFER_REASON_MAX : '';
+    count.style.color = n > DEFER_REASON_MAX ? 'var(--bad)' : '';
+  };
+  box.addEventListener('input', () => { err.textContent = ''; recount(); });
+  const btns = el('div', 'confirm-btns');
+  const go = el('button', 'cbtn go', 'Defer');
+  const no = el('button', 'cbtn', 'Cancel');
+  let busy = false;
+  const submit = async () => {
+    if (busy) return;
+    if (runes() > DEFER_REASON_MAX) { err.textContent = 'Over ' + DEFER_REASON_MAX + ' characters; shorten it.'; return; }
+    busy = true; go.disabled = true;
+    try {
+      const r = await onGo(box.value.trim(), m => { err.textContent = m; });
+      if (r) host.textContent = '';
+    } finally { busy = false; go.disabled = false; }
+  };
+  box.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+    else if (e.key === 'Escape') { e.preventDefault(); host.textContent = ''; }
+  });
+  go.onclick = submit;
+  no.onclick = () => { host.textContent = ''; };
+  back.onclick = e => { if (e.target === back) host.textContent = ''; };
+  btns.append(go, no); c.append(box, meta, btns); back.append(c); host.append(back);
+  recount();
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+}
+
 // ---------- composer wiring ----------
 const input = $('input');
 function autosize() {
@@ -1387,23 +1449,38 @@ $('escBtn').onclick = () => {
 };
 $('deferBtn').onclick = async () => {
   const s = byName(S.current); if (!s) return;
-  const on = !s.deferred;
-  const reason = on ? input.value.trim() : '';
-  try {
-    await api('/api/remote/defer', { name: s.name, on, reason });
-    if (on) { input.value = ''; autosize(); toast('Deferred ' + s.name + (reason ? ': ' + reason : ''), { duration: 1600 }); }
-    else toast('Undeferred ' + s.name, { duration: 1400 });
-    pollQueue();
-  } catch (e) {
-    if (e.code === 'long') {
-      // The reason stays in the composer (it's only cleared on success).
-      toast('Not deferred: ' + e.message + '. Shorten the reason and try again.', { err: true, duration: 6000 });
-    } else if (e.code === 'unconfirmed') {
-      toast(e.message, { err: true, duration: 8000 }); pollQueue();
-    } else if (!handleWriteFailure(e)) {
-      toast(e.message, { err: true });
+  if (s.deferred) {
+    try {
+      await api('/api/remote/defer', { name: s.name, on: false, reason: '' });
+      toast('Undeferred ' + s.name, { duration: 1400 });
+      pollQueue();
+    } catch (e) {
+      if (e.code === 'unconfirmed') { toast(e.message, { err: true, duration: 8000 }); pollQueue(); }
+      else if (!handleWriteFailure(e)) toast(e.message, { err: true });
     }
+    return;
   }
+  // Text typed in the composer seeds the reason; it is cleared from the
+  // composer only once the defer lands.
+  const fromComposer = input.value.trim();
+  reasonSheet(s.name, fromComposer, async (reason, showErr) => {
+    try {
+      await api('/api/remote/defer', { name: s.name, on: true, reason });
+      if (fromComposer && input.value.trim() === fromComposer) { input.value = ''; autosize(); }
+      toast('Deferred ' + s.name + (reason ? ': ' + reason : ''), { duration: 1600 });
+      pollQueue();
+      return true;
+    } catch (e) {
+      if (e.code === 'long') {
+        // Keep the sheet open with the reason in it, so it can be shortened.
+        showErr('Not deferred: ' + e.message + '. Shorten it and try again.');
+        return false;
+      }
+      if (e.code === 'unconfirmed') { toast(e.message, { err: true, duration: 8000 }); pollQueue(); }
+      else if (!handleWriteFailure(e)) toast(e.message, { err: true });
+      return true;
+    }
+  });
 };
 $('conductBtn').onclick = () => { S.conduct = !S.conduct; if (S.conduct) S.pinned = null; pollQueue(); render(); };
 

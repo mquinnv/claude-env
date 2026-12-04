@@ -192,9 +192,9 @@ type webRemote struct {
 	vimAssumed bool
 	// sleep is time.Sleep, swapped out by tests.
 	sleep func(time.Duration)
-	// lastText is the last assistant message of a pane's transcript, ""
-	// when unknown; nil skips the read (tests).
-	lastText func(pane string) string
+	// transcript is a pane's last assistant message and context excerpt,
+	// zero when unknown; nil skips the read (tests).
+	transcript func(pane string) remoteTranscriptView
 	// writeMu serializes everything that types: two phones (or a double
 	// tap) must not interleave their keystrokes in one prompt.
 	writeMu sync.Mutex
@@ -295,7 +295,7 @@ func newWebRemote(fleet *webFleet, cfg Config, token string, gen remoteSuggester
 		vimAssumed: assumed,
 		sleep:      time.Sleep,
 		answered:   map[string]string{},
-		lastText:   webRemoteLastText(),
+		transcript: webRemoteTranscript(),
 
 		projectDirs: slices.Clone(cfg.Launch.ProjectDirs),
 		launch:      launchSession,
@@ -573,6 +573,9 @@ type remoteSessionView struct {
 	ScreenError string `json:"screen_error,omitempty"`
 	// Focus is what the session is asking, for the top of the page.
 	Focus *remoteFocus `json:"focus,omitempty"`
+	// Context is what happened since the last prompt, built from the
+	// transcript. Absent when there is nothing to show.
+	Context *remoteContextView `json:"context,omitempty"`
 }
 
 // remoteFocus is what the session wants from you, read so the page can lead
@@ -622,15 +625,74 @@ func buildRemoteFocus(plain, lastText string) *remoteFocus {
 	return nil
 }
 
-// webRemoteLastText finds a pane's transcript the way the glasses remote
-// does and reads its last assistant message, cached on the file's size and
-// mtime so a 2s poll of an unchanged transcript costs one stat.
-func webRemoteLastText() func(pane string) string {
-	cache := &remoteTextCache{read: lastAssistantText}
-	return func(pane string) string {
+// remoteTranscriptView is everything the session view takes from a pane's
+// transcript in one read.
+type remoteTranscriptView struct {
+	LastText string // newest main-chain assistant text, "" if none
+	Context  remoteContextView
+}
+
+// readRemoteTranscript reads the transcript at path once, seeded from its end.
+func readRemoteTranscript(path string) remoteTranscriptView {
+	r := newEventReader(path)
+	r.SeedFromEnd(remoteTranscriptEvents)
+	events, err := r.Seeded()
+	if err != nil {
+		return remoteTranscriptView{}
+	}
+	v := remoteTranscriptView{Context: remoteContext(events)}
+	for i := len(events) - 1; i >= 0; i-- {
+		if mainChainText(events[i]) {
+			v.LastText = events[i].UserText
+			break
+		}
+	}
+	return v
+}
+
+// remoteTranscriptCache keeps the view per transcript, keyed by the file's
+// size and mtime: a poll of an unchanged transcript costs one os.Stat.
+type remoteTranscriptCache struct {
+	mu   sync.Mutex
+	m    map[string]remoteTranscriptEntry
+	read func(path string) remoteTranscriptView
+}
+
+type remoteTranscriptEntry struct {
+	size int64
+	mod  time.Time
+	view remoteTranscriptView
+}
+
+func (c *remoteTranscriptCache) get(path string) remoteTranscriptView {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return remoteTranscriptView{}
+	}
+	c.mu.Lock()
+	e, ok := c.m[path]
+	c.mu.Unlock()
+	if ok && e.size == fi.Size() && e.mod.Equal(fi.ModTime()) {
+		return e.view
+	}
+	view := c.read(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil || len(c.m) >= remoteTextCacheMax {
+		c.m = map[string]remoteTranscriptEntry{}
+	}
+	c.m[path] = remoteTranscriptEntry{size: fi.Size(), mod: fi.ModTime(), view: view}
+	return view
+}
+
+// webRemoteTranscript finds a pane's transcript the way the glasses remote
+// does and reads it, cached on the file's size and mtime.
+func webRemoteTranscript() func(pane string) remoteTranscriptView {
+	cache := &remoteTranscriptCache{read: readRemoteTranscript}
+	return func(pane string) remoteTranscriptView {
 		path, ok := remoteTranscriptPath(paneMapDir(), claudeProjectsPath(), pane)
 		if !ok {
-			return ""
+			return remoteTranscriptView{}
 		}
 		return cache.get(path)
 	}
@@ -653,6 +715,13 @@ func (r *webRemote) handleSession(w http.ResponseWriter, req *http.Request) {
 	v := remoteSessionView{Session: toRemoteSession(s, pos)}
 	captured := false
 	if s.ClaudePane != "" {
+		var tv remoteTranscriptView
+		if r.transcript != nil {
+			tv = r.transcript(s.ClaudePane)
+			if len(tv.Context.Items) > 0 {
+				v.Context = &tv.Context
+			}
+		}
 		raw, err := r.tmux.capture(s.ClaudePane, true, remoteScreenLines)
 		if err != nil {
 			v.ScreenError = "can't read the screen: " + err.Error()
@@ -661,11 +730,7 @@ func (r *webRemote) handleSession(w http.ResponseWriter, req *http.Request) {
 			captured = true
 			v.PromptEmpty = promptEmpty(raw, r.vimMode)
 			v.Screen = remoteScreenText(raw, remoteScreenLines)
-			last := ""
-			if r.lastText != nil {
-				last = r.lastText(s.ClaudePane)
-			}
-			v.Focus = buildRemoteFocus(v.Screen, last)
+			v.Focus = buildRemoteFocus(v.Screen, tv.LastText)
 			if v.PromptEmpty {
 				v.Screen = remoteTrimPromptBox(v.Screen)
 			}

@@ -56,7 +56,7 @@ func remoteContext(events []Event) remoteContextView {
 			text := e.UserText
 			if r := []rune(text); len(r) > remoteContextPromptRunes {
 				text = string(r[:remoteContextPromptRunes]) // keep the head: a huge paste must not drop the anchor
-				truncated = true
+				// not a drop: nothing earlier is missing, so truncated stays as is
 			}
 			items = append(items, remoteContextItem{Kind: "prompt", Text: text})
 		case mainChainText(e):

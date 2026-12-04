@@ -261,4 +261,7 @@ func TestRemoteContextHugePromptKeepsHead(t *testing.T) {
 	if len(got.Items) != 2 || got.Items[0].Kind != "prompt" || len([]rune(got.Items[0].Text)) != 1500 {
 		t.Fatalf("got %d items, want prompt capped at 1500 plus text", len(got.Items))
 	}
+	if got.Truncated {
+		t.Error("a capped prompt must not set Truncated")
+	}
 }

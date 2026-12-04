@@ -54,7 +54,8 @@ the terminal.
 
   The field is omitted when there is no transcript or nothing to show. `tool` is set only for `kind: "tool"`.
 - **Builder.** `remoteContext(events []Event) remoteContextView`, a pure function so it can be unit tested.
-  - Find the newest event for which `genuinePrompt` is true.
+  - Find the newest real user turn: `Type == "user"` and `genuinePrompt` true. `last-prompt` bookkeeping events are not anchors and are skipped in the walk, so they never show as a second "You" line.
+  - The prompt item is capped at 1500 runes, keeping its head, so a huge paste neither drops the anchor nor the 6000 total.
   - Emit that prompt as `prompt`, then walk the events after it in order:
     - a main-chain assistant event with text (`mainChainText`) becomes `text`;
     - each `ToolUse` on a non-sidechain assistant event becomes `tool`, with a one-line label;
@@ -78,7 +79,7 @@ the terminal.
     - `remove` drops the first entry whose text matches;
     - `popAll` clears the list.
   - Whatever is left is emitted as `kind: "queued"` items after everything else. They don't count toward the newest-first caps (each is capped at about 500 runes; at most 10 are shown).
-  - Harness traffic is not the human's message and is skipped: content starting with `<` covers task notifications and `<cross-session-message …>`, the same rule `genuinePrompt` uses.
+  - Harness traffic is not the human's message, but it IS enqueued during replay so later `dequeue`s stay aligned; it is filtered out only when producing the output (after replay, before the 10 / 500-rune caps): empty content or content starting with `<` covers task notifications and `<cross-session-message …>`, the same rule `genuinePrompt` uses.
   - Accepted risk: an `enqueue` older than the seeded window whose `dequeue` falls inside it would drop the wrong entry. A `dequeue` with an empty list is a no-op.
   - Page: a `queued` item renders like `prompt`, labelled "You · queued", at the bottom of the excerpt. On the phone the collapsed row adds "· N queued" so it's visible without expanding.
 - **Tool label** (`remoteToolLabel(ToolUse) string`). Collapse to one line, then cap at about 120 runes.

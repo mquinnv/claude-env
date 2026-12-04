@@ -224,3 +224,41 @@ func TestRemoteContextQueuedAppended(t *testing.T) {
 		t.Errorf("items = %d, want 40 capped + 1 queued", len(got.Items))
 	}
 }
+
+func TestRemoteContextIgnoresLastPromptEvents(t *testing.T) {
+	got := remoteContext([]Event{
+		rcUser("do it"),
+		rcText("on it"),
+		rcTool("Bash", map[string]interface{}{"command": "ls"}),
+		{Type: "last-prompt", UserText: "do it"},
+	})
+	want := []remoteContextItem{
+		{Kind: "prompt", Text: "do it"},
+		{Kind: "text", Text: "on it"},
+		{Kind: "tool", Text: "ls", Tool: "Bash"},
+	}
+	if !reflect.DeepEqual(got.Items, want) || got.Truncated {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestRemoteQueuedHarnessKeepsAlignment(t *testing.T) {
+	got := remoteQueued([]Event{
+		rcQ("enqueue", "<task-notification>x</task-notification>"),
+		rcQ("enqueue", "also x"),
+		rcQ("dequeue", ""),
+	})
+	if !reflect.DeepEqual(got, []string{"also x"}) {
+		t.Errorf("got %v, want [also x]", got)
+	}
+}
+
+func TestRemoteContextHugePromptKeepsHead(t *testing.T) {
+	got := remoteContext([]Event{
+		rcUser(strings.Repeat("p", 5000)),
+		rcText(strings.Repeat("t", 2000)),
+	})
+	if len(got.Items) != 2 || got.Items[0].Kind != "prompt" || len([]rune(got.Items[0].Text)) != 1500 {
+		t.Fatalf("got %d items, want prompt capped at 1500 plus text", len(got.Items))
+	}
+}

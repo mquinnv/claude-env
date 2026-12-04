@@ -11,12 +11,13 @@ import (
 // produced here — never raw JSON and never tool results, which can hold file
 // contents and secrets.
 const (
-	remoteContextMaxItems  = 40
-	remoteContextMaxRunes  = 6000
-	remoteContextTextRunes = 2000
-	remoteToolLabelRunes   = 120
-	remoteQueuedRunes      = 500
-	remoteQueuedMax        = 10
+	remoteContextMaxItems    = 40
+	remoteContextMaxRunes    = 6000
+	remoteContextTextRunes   = 2000
+	remoteContextPromptRunes = 1500
+	remoteToolLabelRunes     = 120
+	remoteQueuedRunes        = 500
+	remoteQueuedMax          = 10
 )
 
 type remoteContextItem struct {
@@ -30,6 +31,11 @@ type remoteContextView struct {
 	Truncated bool                `json:"truncated"`
 }
 
+// isRealPrompt is a typed user turn. genuinePrompt also accepts the
+// last-prompt bookkeeping events Claude Code writes mid-turn and at turn end;
+// anchoring on those would collapse the excerpt to just the prompt.
+func isRealPrompt(e Event) bool { return e.Type == "user" && genuinePrompt(e) }
+
 // remoteContext builds the excerpt from the newest genuine prompt onward.
 // The newest-first caps (items, total runes) cover the prompt, text and tool
 // items; queued messages are appended afterwards, outside them. Any drop
@@ -37,7 +43,7 @@ type remoteContextView struct {
 func remoteContext(events []Event) remoteContextView {
 	start, truncated := 0, true
 	for i := len(events) - 1; i >= 0; i-- {
-		if genuinePrompt(events[i]) {
+		if isRealPrompt(events[i]) {
 			start, truncated = i, false
 			break
 		}
@@ -46,8 +52,13 @@ func remoteContext(events []Event) remoteContextView {
 	var items []remoteContextItem
 	for _, e := range events[start:] {
 		switch {
-		case genuinePrompt(e):
-			items = append(items, remoteContextItem{Kind: "prompt", Text: e.UserText})
+		case isRealPrompt(e):
+			text := e.UserText
+			if r := []rune(text); len(r) > remoteContextPromptRunes {
+				text = string(r[:remoteContextPromptRunes]) // keep the head: a huge paste must not drop the anchor
+				truncated = true
+			}
+			items = append(items, remoteContextItem{Kind: "prompt", Text: text})
 		case mainChainText(e):
 			text := e.UserText
 			if r := []rune(text); len(r) > remoteContextTextRunes {
@@ -121,9 +132,10 @@ func remoteToolLabel(u ToolUse) string {
 
 // remoteQueued replays queue-operation events into the messages still waiting
 // in Claude Code's queue, oldest first, at most remoteQueuedMax of them. A
-// dequeue on an empty list is a no-op. Harness traffic (content starting with
-// "<": task notifications, cross-session messages) is not the user's message
-// and is skipped, as in genuinePrompt.
+// dequeue on an empty list is a no-op. Harness traffic (content empty or
+// starting with "<": task notifications, agent and cross-session messages) is
+// not the user's message: it is replayed, so dequeues stay aligned, and only
+// filtered out of the result.
 func remoteQueued(events []Event) []string {
 	var q []string
 	for _, e := range events {
@@ -132,11 +144,9 @@ func remoteQueued(events []Event) []string {
 		}
 		switch e.QueueOp {
 		case "enqueue":
-			text := strings.TrimSpace(e.QueueText)
-			if text == "" || strings.HasPrefix(text, "<") {
-				continue
-			}
-			q = append(q, text)
+			// Harness entries are enqueued too, so later dequeues (which
+			// pop the front) stay aligned; they are filtered at output.
+			q = append(q, strings.TrimSpace(e.QueueText))
 		case "dequeue":
 			if len(q) > 0 {
 				q = q[1:]
@@ -153,15 +163,19 @@ func remoteQueued(events []Event) []string {
 			q = nil
 		}
 	}
-	if len(q) > remoteQueuedMax {
-		q = q[:remoteQueuedMax]
-	}
-	out := make([]string, len(q))
-	for i, s := range q {
-		if r := []rune(s); len(r) > remoteQueuedRunes {
-			s = string(r[:remoteQueuedRunes])
+	var human []string
+	for _, s := range q {
+		if s != "" && !strings.HasPrefix(s, "<") {
+			human = append(human, s)
 		}
-		out[i] = s
 	}
-	return out
+	if len(human) > remoteQueuedMax {
+		human = human[:remoteQueuedMax]
+	}
+	for i, s := range human {
+		if r := []rune(s); len(r) > remoteQueuedRunes {
+			human[i] = string(r[:remoteQueuedRunes])
+		}
+	}
+	return human
 }

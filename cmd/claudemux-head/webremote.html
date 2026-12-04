@@ -289,6 +289,53 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   width: 100%; font: 16px ui-monospace, Menlo, monospace; padding: 14px; border-radius: 12px;
   border: 1px solid var(--line); background: var(--panel); color: var(--text); margin: 10px 0;
 }
+/* ---------- wide (desktop): sidebar | center | screen ---------- */
+#sidebar { display: none; }
+@media (min-width: 1100px) {
+  :root {
+    --side-w: 280px; --screen-w: clamp(420px, 38vw, 720px);
+    /* The center column's edges, for the fixed composer and toast. Once the
+       window is wider than the grid (760 + 24 + screen), main centers it and
+       half the spare room sits on each side; without it the composer runs
+       under the screen. */
+    --center-free: max(0px, (100vw - var(--side-w) - 32px - 784px - var(--screen-w)) / 2);
+    --center-l: calc(var(--side-w) + var(--center-free));
+    --center-r: calc(var(--screen-w) + 24px + var(--center-free));
+  }
+  #sidebar {
+    display: block; position: fixed; top: var(--head-h, 53px); left: 0; bottom: 0; width: var(--side-w);
+    overflow-y: auto; -webkit-overflow-scrolling: touch; z-index: 10;
+    padding: 4px 12px 16px; border-right: 1px solid var(--line); background: var(--bg);
+  }
+  #sidebar .group-label:first-child { margin-top: 10px; }
+  .row.current { border-color: var(--accent); background: var(--panel2); }
+  main {
+    max-width: none; margin-left: var(--side-w);
+    display: grid; grid-template-columns: minmax(0, 760px) var(--screen-w);
+    column-gap: 24px; align-items: start; justify-content: center;
+  }
+  main > * { grid-column: 1; }
+  body.no-token main { display: block; max-width: 640px; margin: 0 auto; }
+  .screen-card {
+    grid-column: 2; grid-row: 1 / span 50; margin-top: 0;
+    position: sticky; top: calc(var(--head-h, 53px) + 12px);
+  }
+  .screen, .screen.tall { max-height: calc(100vh - var(--head-h, 53px) - 80px); font-size: 12.5px; }
+  .screen-toggle { display: none; }
+  .composer { left: var(--center-l); right: var(--center-r); }
+  .composer-inner { max-width: 760px; }
+  #listBtn { display: none; }
+  #newSheet {
+    inset: 8vh auto auto 50%; transform: translateX(-50%);
+    width: min(640px, 92vw); max-height: 80vh;
+    border-radius: var(--radius); border: 1px solid var(--line);
+    box-shadow: 0 20px 60px rgba(0,0,0,.45);
+  }
+  #sheet { display: none; }
+  .toast { left: var(--center-l); right: var(--center-r); margin: 0 auto; }
+  .confirm-back { align-items: center; justify-content: center; }
+  .confirm { max-width: 480px; border-radius: 20px; border: 1px solid var(--line); }
+}
 </style>
 </head>
 <body>
@@ -301,6 +348,8 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   <button class="hbtn" id="newBtn" aria-label="New session" title="New session">＋</button>
   <button class="hbtn" id="listBtn" aria-label="All sessions">☰</button>
 </header>
+
+<aside id="sidebar" class="hidden"></aside>
 
 <main id="main"></main>
 
@@ -385,6 +434,9 @@ if (wantNewSheet && !/token=/.test(location.hash)) history.replaceState(null, ''
 })();
 
 let token = hashToken || store.get(TOKEN_KEY) || '';
+
+// Wide (desktop) layout: sidebar | center | screen. See the @media block.
+const WIDE = window.matchMedia('(min-width: 1100px)');
 
 // ---------- state ----------
 const S = {
@@ -766,7 +818,10 @@ function render() {
   cb.classList.toggle('on', S.conduct);
   cb.setAttribute('aria-pressed', String(S.conduct));
   cb.textContent = S.conduct ? '▶ Conduct' : '❚❚ Paused';
+  document.body.classList.toggle('no-token', !token);
+  $('sidebar').classList.toggle('hidden', !token);
   if (!token) { renderSetup(false); return; }
+  if (WIDE.matches) renderSidebar();
   if (!$('sheet').classList.contains('hidden')) renderSheet();
   if (!S.current) { renderEmpty(); return; }
   renderDetail();
@@ -835,6 +890,8 @@ function sessionRow(s) {
   mid.append(el('div', 'row-sub', s.deferred && s.defer_reason ? '⏸ ' + s.defer_reason : (s.summary || s.topic || s.prompt || '')));
   r.append(mid);
   r.append(el('span', 'pill ' + stateClass(s), s.queue ? '#' + s.queue + ' ' + stateText(s) : stateText(s)));
+  r.dataset.name = s.name;
+  r.classList.toggle('current', s.name === S.current);
   r.onclick = () => openSession(s.name);
   return r;
 }
@@ -1118,20 +1175,31 @@ function ago(iso) {
 }
 
 // ---------- list sheet ----------
-function renderSheet() {
-  const list = $('sheetList'); list.textContent = '';
-  const groups = [
+// The list's groups, shared by the sheet (phone) and the sidebar (wide).
+function sessionGroups() {
+  return [
     ['Waiting', S.queue.map(byName).filter(Boolean)],
     ['Working', S.sessions.filter(s => !s.waiting && !s.deferred && !s.closing)],
     ['Deferred', S.sessions.filter(s => s.deferred)],
     ['Closing', S.sessions.filter(s => s.closing && !s.deferred && !s.queue)],
   ];
-  groups.forEach(([label, rows]) => {
+}
+function fillSessionList(list) {
+  list.textContent = '';
+  sessionGroups().forEach(([label, rows]) => {
     if (!rows.length) return;
     list.append(el('div', 'group-label', label + ' · ' + rows.length));
     rows.forEach(s => list.append(sessionRow(s)));
   });
   if (!S.sessions.length) list.append(el('div', 'note', 'No sessions.'));
+}
+function renderSheet() { fillSessionList($('sheetList')); }
+// The always-visible list in wide mode; the same rows as the sheet.
+function renderSidebar() {
+  const side = $('sidebar');
+  const y = side.scrollTop;
+  fillSessionList(side);
+  side.scrollTop = y;
 }
 function closeSheet() { $('sheet').classList.add('hidden'); }
 $('listBtn').onclick = () => { renderSheet(); $('sheet').classList.remove('hidden'); };
@@ -1500,6 +1568,21 @@ if (window.visualViewport) {
   vv.addEventListener('scroll', onVV);
   onVV();
 }
+
+// ---------- wide layout (desktop) ----------
+// The layout itself is CSS; JS only measures the header (the sidebar and
+// the sticky screen sit under it) and re-renders when the mode flips.
+function measureHead() {
+  document.documentElement.style.setProperty('--head-h', document.querySelector('header').offsetHeight + 'px');
+}
+WIDE.addEventListener('change', () => {
+  measureHead();
+  closeSheet();
+  render();
+  setComposerHeight();
+});
+window.addEventListener('resize', measureHead);
+measureHead();
 
 render();
 if (token) pollQueue(); else probeSetup();

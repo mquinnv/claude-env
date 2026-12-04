@@ -1275,9 +1275,9 @@ function ago(iso) {
 function sessionGroups() {
   return [
     ['Waiting', S.queue.map(byName).filter(Boolean)],
+    ['Closing', S.sessions.filter(s => s.closing && !s.deferred && !s.queue)],
     ['Working', S.sessions.filter(s => !s.waiting && !s.deferred && !s.closing)],
     ['Deferred', S.sessions.filter(s => s.deferred)],
-    ['Closing', S.sessions.filter(s => s.closing && !s.deferred && !s.queue)],
   ];
 }
 // sideQuery filters the wide sidebar (⌘F); the phone sheet ignores it.

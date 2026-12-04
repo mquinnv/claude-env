@@ -1612,10 +1612,10 @@ function onShortcut(e) {
   if (/^[1-9]$/.test(k)) {
     const b = $('main').querySelector('[data-key="' + k + '"]');
     if (b) b.click(); else done = false;
-  } else if (k === 'j' || k === 'ArrowDown' || k === 'k' || k === 'ArrowUp') {
+  } else if (k === 'j' || k === 'k') {
     const rows = Array.from($('sidebar').querySelectorAll('.row[data-name]'));
     const i = rows.findIndex(r => r.dataset.name === S.current);
-    const next = k === 'j' || k === 'ArrowDown';
+    const next = k === 'j';
     const to = i < 0 ? (next ? rows[0] : null) : rows[next ? i + 1 : i - 1];
     if (to) openSession(to.dataset.name); else done = false;
   } else if (k === 's') {
@@ -1623,7 +1623,11 @@ function onShortcut(e) {
   } else if (k === 'd') {
     $('deferBtn').click();
   } else if (k === 'Escape') {
-    if (!$('escBtn').classList.contains('hidden')) $('escBtn').click(); else done = false;
+    // Only a dialog's Esc: on a busy session the button is Interrupt, which
+    // has no undo, and a stray second Esc after leaving the composer must
+    // not stop a turn.
+    const cur = byName(S.current);
+    if (cur && cur.waiting && cur.dialog && !$('escBtn').classList.contains('hidden')) $('escBtn').click(); else done = false;
   } else if (k === '/' || k === 'r') {
     $('input').focus();
   } else if (k === 'n') {

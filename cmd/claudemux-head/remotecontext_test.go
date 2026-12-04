@@ -265,3 +265,55 @@ func TestRemoteContextHugePromptKeepsHead(t *testing.T) {
 		t.Error("a capped prompt must not set Truncated")
 	}
 }
+
+// Real harness entries are removed with text that differs from what was
+// enqueued (here an extra hop-chain attribute on enqueue). The remove must
+// still take the harness entry out, so the next dequeue pops the human one.
+func TestRemoteQueuedHarnessRemoveMismatch(t *testing.T) {
+	base := []Event{
+		rcQ("enqueue", `<cross-session-message from="x" hop-chain="a">hi</cross-session-message>`),
+		rcQ("enqueue", "also x"),
+		rcQ("remove", `<cross-session-message from="x">hi</cross-session-message>`),
+	}
+	if got := remoteQueued(base); !reflect.DeepEqual(got, []string{"also x"}) {
+		t.Errorf("human still pending: got %v, want [also x]", got)
+	}
+	if got := remoteQueued(append(base, rcQ("dequeue", ""))); len(got) != 0 {
+		t.Errorf("human delivered: got %v, want []", got)
+	}
+}
+
+func TestRemoteQueueRemovePrefersSameTag(t *testing.T) {
+	q := []string{"<task-notification>a</task-notification>", "<agent-message to=b>m</agent-message>", "h"}
+	got := remoteQueueRemove(q, "<agent-message>m</agent-message>")
+	want := []string{"<task-notification>a</task-notification>", "h"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("same tag: got %v, want %v", got, want)
+	}
+	got = remoteQueueRemove([]string{"<task-notification>a</task-notification>", "h"}, "<agent-message>m</agent-message>")
+	if !reflect.DeepEqual(got, []string{"h"}) {
+		t.Errorf("fallback to any harness entry: got %v, want [h]", got)
+	}
+	if got := remoteQueueRemove([]string{"h"}, "<x>y</x>"); !reflect.DeepEqual(got, []string{"h"}) {
+		t.Errorf("no harness entry: got %v, want [h]", got)
+	}
+	if got := remoteQueueRemove([]string{"a", "b"}, "c"); !reflect.DeepEqual(got, []string{"a", "b"}) {
+		t.Errorf("unmatched human remove: got %v, want [a b]", got)
+	}
+}
+
+func TestRemoteContextIgnoresInterruptMarker(t *testing.T) {
+	got := remoteContext([]Event{
+		rcUser("do it"),
+		rcText("on it"),
+		rcUser("[Request interrupted by user]"),
+		rcUser("[Request interrupted by user for tool use]"),
+	})
+	want := []remoteContextItem{
+		{Kind: "prompt", Text: "do it"},
+		{Kind: "text", Text: "on it"},
+	}
+	if !reflect.DeepEqual(got.Items, want) || got.Truncated {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}

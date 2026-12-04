@@ -2484,6 +2484,19 @@ func TestRemoteSessionContext(t *testing.T) {
 	}
 }
 
+// With no dialog on screen, the transcript's LastText becomes the message focus.
+func TestRemoteSessionMessageFocus(t *testing.T) {
+	r, ft, h := newTestRemote(t, testFleet(idleSession()), nil)
+	ft.screens["%1"] = idleScreen("")
+	r.transcript = func(string) remoteTranscriptView {
+		return remoteTranscriptView{LastText: "Tests pass. Merge it?"}
+	}
+	v := decodeSessionView(t, remoteDo(t, h, "GET", "/api/remote/session?name=a", testRemoteToken, nil))
+	if v.Focus == nil || v.Focus.Kind != "message" || v.Focus.Text != "Tests pass. Merge it?" {
+		t.Fatalf("focus = %+v, want message %q", v.Focus, "Tests pass. Merge it?")
+	}
+}
+
 func TestRemoteSessionNoContext(t *testing.T) {
 	r, ft, h := newTestRemote(t, testFleet(idleSession()), nil)
 	ft.screens["%1"] = idleScreen("")

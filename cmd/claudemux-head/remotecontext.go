@@ -33,8 +33,13 @@ type remoteContextView struct {
 
 // isRealPrompt is a typed user turn. genuinePrompt also accepts the
 // last-prompt bookkeeping events Claude Code writes mid-turn and at turn end;
-// anchoring on those would collapse the excerpt to just the prompt.
-func isRealPrompt(e Event) bool { return e.Type == "user" && genuinePrompt(e) }
+// anchoring on those would collapse the excerpt to just the prompt. The
+// "[Request interrupted by user" marker Claude Code writes as a user turn is
+// not something the user typed, so it is neither an anchor nor an item.
+func isRealPrompt(e Event) bool {
+	return e.Type == "user" && genuinePrompt(e) &&
+		!strings.HasPrefix(strings.TrimSpace(e.UserText), "[Request interrupted by user")
+}
 
 // remoteContext builds the excerpt from the newest genuine prompt onward.
 // The newest-first caps (items, total runes) cover the prompt, text and tool
@@ -152,13 +157,7 @@ func remoteQueued(events []Event) []string {
 				q = q[1:]
 			}
 		case "remove":
-			text := strings.TrimSpace(e.QueueText)
-			for i, s := range q {
-				if s == text {
-					q = append(q[:i:i], q[i+1:]...)
-					break
-				}
-			}
+			q = remoteQueueRemove(q, strings.TrimSpace(e.QueueText))
 		case "popAll":
 			q = nil
 		}
@@ -178,4 +177,48 @@ func remoteQueued(events []Event) []string {
 		}
 	}
 	return human
+}
+
+// remoteQueueRemove drops text from q: the exact entry if there is one.
+// Otherwise, for harness text (starting with "<"), whose remove record can
+// differ from its enqueue record (an extra attribute on enqueue), it drops
+// the first pending harness entry, preferring one with the same leading tag
+// name. Leaving it in place would let the next dequeue pop a human message
+// instead, keeping a delivered message listed as queued.
+func remoteQueueRemove(q []string, text string) []string {
+	drop := func(i int) []string { return append(q[:i:i], q[i+1:]...) }
+	for i, s := range q {
+		if s == text {
+			return drop(i)
+		}
+	}
+	if !strings.HasPrefix(text, "<") {
+		return q
+	}
+	tag, first := remoteLeadingTag(text), -1
+	for i, s := range q {
+		if !strings.HasPrefix(s, "<") {
+			continue
+		}
+		if remoteLeadingTag(s) == tag {
+			return drop(i)
+		}
+		if first < 0 {
+			first = i
+		}
+	}
+	if first >= 0 {
+		return drop(first)
+	}
+	return q
+}
+
+// remoteLeadingTag is the element name s opens with ("task-notification" for
+// "<task-notification>..."); s must start with "<".
+func remoteLeadingTag(s string) string {
+	s = s[1:]
+	if i := strings.IndexAny(s, " \t\r\n>/"); i >= 0 {
+		s = s[:i]
+	}
+	return s
 }

@@ -392,19 +392,29 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   main > * { grid-column: 1; }
   body.no-token main { display: block; max-width: 640px; margin: 0 auto; }
   /* The right column is "why": the context excerpt over the screen, both
-     sticky beside the decision. The excerpt takes at most 45%. */
+     sticky beside the decision. A max-height, not a height: the column is
+     only as tall as its cards, so a short session does not make the page
+     scroll. */
   .right-col {
+    --col-h: calc(100vh - var(--head-h, 53px) - 24px);
     grid-column: 2; grid-row: 1 / span 50;
     position: sticky; top: calc(var(--head-h, 53px) + 12px);
-    /* A definite height, so the excerpt's 45% resolves; the cards inside
-       keep their content height, and the rest of the column is empty. */
-    height: calc(100vh - var(--head-h, 53px) - 24px);
+    max-height: var(--col-h);
+    /* main's bottom padding clears the composer under the center column;
+       the right column has no composer under it, so it reaches into that
+       padding instead of growing the page past the viewport. */
+    margin-bottom: calc(-1 * (var(--composer-h, 140px) + var(--kb) + 16px));
     display: flex; flex-direction: column; gap: 12px; min-height: 0;
   }
-  .screen-card { margin-top: 0; display: flex; flex-direction: column; min-height: 0; flex: 0 1 auto; }
+  /* The screen takes what the excerpt leaves, and shrinks (scrolling inside)
+     when both do not fit; since the excerpt stops at 45%, the screen keeps
+     the rest. */
+  .screen-card { margin-top: 0; display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
   .screen, .screen.tall { max-height: calc(100vh - var(--head-h, 53px) - 80px); min-height: 0; font-size: 12.5px; }
+  /* The excerpt keeps its content height up to its cap and never shrinks
+     below it; the cap is sized off the viewport, not the column. */
   .right-col .context {
-    margin: 0; flex: 0 1 auto; max-height: 45%; min-height: 0;
+    margin: 0; flex: 0 0 auto; max-height: calc(var(--col-h) * .45); min-height: 0;
     display: flex; flex-direction: column; background: var(--panel2);
   }
   .right-col .ctx-body { max-height: none; flex: 1 1 auto; min-height: 0; margin: 0; padding: 10px 12px; border: 0; }
@@ -1161,10 +1171,12 @@ function renderContext(ds, d) {
     tog.onclick = () => {
       const open = !node.classList.contains('open');
       node.classList.toggle('open', open);
+      tog.setAttribute('aria-expanded', String(open));
       S.contextOpen = { name: ds.name, open };
       if (open) body.scrollTop = body.scrollHeight;
     };
     node.classList.toggle('open', S.contextOpen.open);
+    tog.setAttribute('aria-expanded', String(!!S.contextOpen.open));
     node.append(tog);
   }
   body.addEventListener('touchstart', () => { SCR.touching = true; screenActivity(800); }, { passive: true });

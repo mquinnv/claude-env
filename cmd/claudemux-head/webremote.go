@@ -632,10 +632,16 @@ type remoteTranscriptView struct {
 	Context  remoteContextView
 }
 
+// webRemoteTranscriptEvents is how far back the web remote reads the
+// transcript. Deeper than the glasses remote's remoteTranscriptEvents: the
+// context excerpt anchors on the newest real prompt, and long tool-heavy
+// turns often put it more than 200 events back.
+const webRemoteTranscriptEvents = 800
+
 // readRemoteTranscript reads the transcript at path once, seeded from its end.
 func readRemoteTranscript(path string) remoteTranscriptView {
 	r := newEventReader(path)
-	r.SeedFromEnd(remoteTranscriptEvents)
+	r.SeedFromEnd(webRemoteTranscriptEvents)
 	events, err := r.Seeded()
 	if err != nil {
 		return remoteTranscriptView{}

@@ -185,14 +185,14 @@ type webSession struct {
 	AccountColor string `json:"account_color,omitempty"`
 	// PR is the session's active pull request as "#N" and PRURL its GitHub
 	// page, both omitted when the session has linked none.
-	PR          string `json:"pr,omitempty"`
-	PRURL       string `json:"pr_url,omitempty"`
+	PR    string `json:"pr,omitempty"`
+	PRURL string `json:"pr_url,omitempty"`
 	// PRState is the PR's state from the heads' shared cache ("open",
 	// "draft", "merged", "closed"), omitted while unknown; PRChecks its
 	// checks rollup ("pass", "pending", "fail"), only for an open or draft
 	// PR, as the lobby row shows it.
-	PRState  string `json:"pr_state,omitempty"`
-	PRChecks string `json:"pr_checks,omitempty"`
+	PRState     string `json:"pr_state,omitempty"`
+	PRChecks    string `json:"pr_checks,omitempty"`
 	Topic       string `json:"topic,omitempty"`
 	Summary     string `json:"summary,omitempty"`
 	Prompt      string `json:"prompt,omitempty"`

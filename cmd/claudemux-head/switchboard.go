@@ -90,6 +90,12 @@ type swSession struct {
 	// predates the option.
 	PRRepo   string
 	PRNumber int
+	// PRStatus / PRStatusKnown are that PR's status as the heads' shared
+	// cache holds it (readSharedPRStatus), filled by the poll after the
+	// listing is parsed: the lobby never runs gh itself. Known is false with
+	// no PR, no fresh entry, or a failed fetch.
+	PRStatus      PRStatus
+	PRStatusKnown bool
 	// Account is the Claude account the session runs on (@claudemux_account,
 	// set by the launcher), "" when the head predates the option or the value
 	// is not a valid account name.

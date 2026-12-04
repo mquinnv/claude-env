@@ -14,7 +14,7 @@
     --wait: #d97706; --busy: #2563eb; --defer: #0e7490; --defer-badge: #00d7ff; --defer-ink: #080808; --bar: #e5e7eb; --fill: #2563eb;
     --hover: #f3f4f6; --defer-bg: #ecfeff; --defer-line: #a5f3fc; --defer-hover: #cffafe;
     --close: #be123c; --close-badge: #ff5f87; --close-bg: #fff1f2; --close-line: #fecdd3; --close-hover: #ffe4e6;
-    --pr: #1a7f37;
+    --pr: #1a7f37; --pr-draft: #59636e; --pr-merged: #8250df; --pr-closed: #cf222e; --pr-pending: #9a6700;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -22,7 +22,7 @@
       --wait: #f59e0b; --busy: #60a5fa; --defer: #00d7ff; --bar: #2a2b2f; --fill: #60a5fa;
       --hover: #222327; --defer-bg: #0b1f25; --defer-line: #164e5a; --defer-hover: #10303a;
       --close: #ff5f87; --close-bg: #25101a; --close-line: #5a1630; --close-hover: #3a1022;
-      --pr: #3fb950;
+      --pr: #3fb950; --pr-draft: #9198a1; --pr-merged: #a371f7; --pr-closed: #f85149; --pr-pending: #d29922;
     }
   }
   * { box-sizing: border-box; }
@@ -101,6 +101,12 @@
   .from { color: var(--dim); margin-right: .4em; }
   .pr { color: var(--pr); margin-left: .5em; font-size: .9em; text-decoration: none; }
   a.pr:hover { text-decoration: underline; }
+  .pr-draft { color: var(--pr-draft); }
+  .pr-merged { color: var(--pr-merged); }
+  .pr-closed { color: var(--pr-closed); }
+  .pr-checks-pass { color: var(--pr); }
+  .pr-checks-pending { color: var(--pr-pending); }
+  .pr-checks-fail { color: var(--pr-closed); }
   /* The closing section reuses the deferred one's shape and overrides only
      its hue, so the two lists cannot drift apart in layout. */
   section.closing { border-color: var(--close-line); background: var(--close-bg); }
@@ -210,6 +216,8 @@
     return c;
   }
 
+  var PR_CHECKS = { pass: ['✓', 'checks pass'], pending: ['●', 'checks running'], fail: ['✗', 'checks failing'] };
+
   function nameCell(s) {
     var n = el('span', 'name');
     if (s.emoji) n.appendChild(el('span', 'ico', s.emoji));
@@ -220,6 +228,16 @@
     if (s.pr) {
       var pr = el(s.pr_url ? 'a' : 'span', 'pr', s.pr);
       if (s.pr_url) { pr.href = s.pr_url; pr.target = '_blank'; pr.rel = 'noopener'; }
+      // Tinted by state and followed by the checks glyph, as the lobby row
+      // draws it; the title spells both out for a reader without the colours.
+      if (s.pr_state) pr.className += ' pr-' + s.pr_state;
+      var checks = PR_CHECKS[s.pr_checks];
+      if (checks) {
+        var g = el('span', 'pr-checks pr-checks-' + s.pr_checks, ' ' + checks[0]);
+        pr.appendChild(g);
+      }
+      var tip = [s.pr_state, checks && checks[1]].filter(Boolean).join(', ');
+      if (tip) pr.title = tip;
       c.appendChild(pr);
     }
     // The account badge, sent only when several accounts are configured.

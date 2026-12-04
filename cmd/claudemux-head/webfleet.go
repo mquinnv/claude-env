@@ -187,6 +187,12 @@ type webSession struct {
 	// page, both omitted when the session has linked none.
 	PR          string `json:"pr,omitempty"`
 	PRURL       string `json:"pr_url,omitempty"`
+	// PRState is the PR's state from the heads' shared cache ("open",
+	// "draft", "merged", "closed"), omitted while unknown; PRChecks its
+	// checks rollup ("pass", "pending", "fail"), only for an open or draft
+	// PR, as the lobby row shows it.
+	PRState  string `json:"pr_state,omitempty"`
+	PRChecks string `json:"pr_checks,omitempty"`
 	Topic       string `json:"topic,omitempty"`
 	Summary     string `json:"summary,omitempty"`
 	Prompt      string `json:"prompt,omitempty"`
@@ -277,6 +283,7 @@ func buildWebFleetView(snap swSnapshot, rl RateLimits, rlOK bool, windows []Mode
 			Model:       webModelName(s.Model),
 			PR:          swPRText(s),
 			PRURL:       prURL(s.PRRepo, s.PRNumber),
+			PRState:     prStateWord(s.PRStatus, s.PRStatusKnown && s.PRNumber > 0),
 			Topic:       s.Topic,
 			Summary:     s.Summary,
 			Prompt:      s.Prompt,
@@ -289,6 +296,9 @@ func buildWebFleetView(snap swSnapshot, rl RateLimits, rlOK bool, windows []Mode
 			// The lobby's wording without its ⏻ glyph: the page's closing
 			// section already carries one in its heading.
 			ClosingLabel: strings.TrimPrefix(swClosingText(s.Closing, s.State), "⏻ "),
+		}
+		if swPRChecks(s) != "" {
+			ws.PRChecks = s.PRStatus.Checks
 		}
 		if isHex6(s.Color) {
 			ws.Color = "#" + s.Color

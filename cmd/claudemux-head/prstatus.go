@@ -225,6 +225,118 @@ func prStatusTickCmd() tea.Cmd {
 	return tea.Tick(prStatusTick, func(time.Time) tea.Msg { return prTickMsg{} })
 }
 
+// prStatusStaleTTLs is how many TTLs old a shared entry may be before a
+// reader that cannot refresh it (the lobby, the web page) stops trusting it.
+// A live head showing the PR re-fetches within a TTL plus a tick, so an entry
+// older than this was left behind by a head that died or moved on, and its
+// colour would be a guess.
+const prStatusStaleTTLs = 3
+
+// readSharedPRStatus is the shared entry for repo#num as a reader that never
+// runs gh sees it: ok only for an entry a head wrote recently (within
+// prStatusStaleTTLs of its TTL) that is not a failed fetch.
+func readSharedPRStatus(repo string, num int, now time.Time) (PRStatus, bool) {
+	if repo == "" || num <= 0 {
+		return PRStatus{}, false
+	}
+	path := prStatusCachePath(prKey(PRLink{Repo: repo, Number: num}))
+	if path == "" {
+		return PRStatus{}, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return PRStatus{}, false
+	}
+	var e PRStatus
+	if json.Unmarshal(data, &e) != nil || e.At.IsZero() || e.Err || e.State == "" {
+		return PRStatus{}, false
+	}
+	if now.Sub(e.At) >= prStatusStaleTTLs*e.ttl() || e.At.Sub(now) > gitStatusClockSkew {
+		return PRStatus{}, false
+	}
+	return e, true
+}
+
+// attachPRStatuses fills each session's PRStatus from the shared cache, one
+// file read per distinct PR. It runs in the lobby's poll command, off the UI
+// goroutine.
+func attachPRStatuses(sessions []swSession, now time.Time) {
+	type entry struct {
+		s  PRStatus
+		ok bool
+	}
+	seen := map[string]entry{}
+	for i := range sessions {
+		sess := &sessions[i]
+		if sess.PRNumber <= 0 || sess.PRRepo == "" {
+			continue
+		}
+		key := prKey(PRLink{Repo: sess.PRRepo, Number: sess.PRNumber})
+		e, hit := seen[key]
+		if !hit {
+			e.s, e.ok = readSharedPRStatus(sess.PRRepo, sess.PRNumber, now)
+			seen[key] = e
+		}
+		sess.PRStatus, sess.PRStatusKnown = e.s, e.ok
+	}
+}
+
+// prStateWord is the state as the lobby and web page name it: "open",
+// "draft", "merged" or "closed"; "" for a status that is not known.
+func prStateWord(s PRStatus, known bool) string {
+	if !known || s.Err {
+		return ""
+	}
+	switch {
+	case s.State == "MERGED":
+		return "merged"
+	case s.State == "CLOSED":
+		return "closed"
+	case s.State != "OPEN":
+		return ""
+	case s.Draft:
+		return "draft"
+	}
+	return "open"
+}
+
+// prChecksGlyph is the checks glyph the head's chip draws, "" for none.
+func prChecksGlyph(checks string) string {
+	switch checks {
+	case prChecksPass:
+		return "✓"
+	case prChecksPending:
+		return "●"
+	case prChecksFail:
+		return "✗"
+	}
+	return ""
+}
+
+func prChecksStyle(checks string) lipgloss.Style {
+	switch checks {
+	case prChecksPending:
+		return prPendingStyle
+	case prChecksFail:
+		return prFailStyle
+	}
+	return prPassStyle
+}
+
+// prStateStyle tints a PR number by its state word; unknown stays open green,
+// what the lobby has always shown.
+func prStateStyle(word string) lipgloss.Style {
+	switch word {
+	case "draft":
+		return prDraftStyle
+	case "merged":
+		return prMergedStyle
+	case "closed":
+		return prClosedStyle
+	}
+	return prOpenStyle
+}
+
 // currentPR is the PR the session most recently linked, zero for none.
 func (m model) currentPR() PRLink {
 	if m.reader == nil {
@@ -287,13 +399,8 @@ func prChip(pr PRLink, s PRStatus, known bool) string {
 	default:
 		parts = append(parts, prOpenStyle.Render(num))
 	}
-	switch s.Checks {
-	case prChecksPass:
-		parts = append(parts, prPassStyle.Render("✓"))
-	case prChecksPending:
-		parts = append(parts, prPendingStyle.Render("●"))
-	case prChecksFail:
-		parts = append(parts, prFailStyle.Render("✗"))
+	if g := prChecksGlyph(s.Checks); g != "" {
+		parts = append(parts, prChecksStyle(s.Checks).Render(g))
 	}
 	if s.Mergeable == "CONFLICTING" {
 		parts = append(parts, prFailStyle.Render("conflict"))

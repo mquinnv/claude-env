@@ -880,6 +880,7 @@ func swPollCmd(selfPane string, rlPaths map[string]string) tea.Cmd {
 			return msg
 		}
 		msg.snap = buildSwSnapshot(sessOut, paneOut, clientOut, selfPane)
+		attachPRStatuses(msg.snap.Sessions, msg.at)
 		return msg
 	}
 }
@@ -1787,6 +1788,49 @@ func swPRText(sess swSession) string {
 	return fmt.Sprintf("#%d", sess.PRNumber)
 }
 
+// swPRChecks is the checks glyph a row's PR cell appends, "" when there is
+// none to show: the status is unknown, the PR is merged or closed (its checks
+// no longer matter, as on the head's chip), or it has no checks.
+func swPRChecks(sess swSession) string {
+	switch prStateWord(sess.PRStatus, sess.PRStatusKnown) {
+	case "open", "draft":
+		return prChecksGlyph(sess.PRStatus.Checks)
+	}
+	return ""
+}
+
+// swPRCellText is the PR cell's plain text, "#N" plus " ✓"/" ●"/" ✗" when
+// swPRChecks has a glyph: what rowPRW measures.
+func swPRCellText(sess swSession) string {
+	t := swPRText(sess)
+	if g := swPRChecks(sess); t != "" && g != "" {
+		t += " " + g
+	}
+	return t
+}
+
+// swPRCell renders a row's PR cell padded to w: the number tinted by the PR's
+// state the way the head's chip tints it (open green, draft grey, merged
+// purple, closed red; open green while the status is unknown), then the
+// checks glyph in its own colour. The state is colour only here — the
+// head's words ("draft", "merged") would widen the fleet-wide column for
+// every row.
+func swPRCell(sess swSession, w int) string {
+	num := swPRText(sess)
+	if num == "" {
+		return strings.Repeat(" ", w)
+	}
+	plain := swPRCellText(sess)
+	if lipgloss.Width(plain) > w {
+		return swCell(num, w, swPRStyle, false)
+	}
+	out := prStateStyle(prStateWord(sess.PRStatus, sess.PRStatusKnown)).Render(num)
+	if g := swPRChecks(sess); g != "" {
+		out += " " + prChecksStyle(sess.PRStatus.Checks).Render(g)
+	}
+	return out + strings.Repeat(" ", w-lipgloss.Width(plain))
+}
+
 // rowPRW is the PR column's width for this render, its leading space
 // included: 0 when no session in the fleet has a PR, so a fleet without PRs
 // lays out exactly as it did before the column existed. Fleet-wide for the
@@ -1795,7 +1839,7 @@ func swPRText(sess swSession) string {
 func (m swModel) rowPRW() int {
 	w := 0
 	for _, sess := range m.snap.Sessions {
-		w = max(w, lipgloss.Width(swPRText(sess)))
+		w = max(w, lipgloss.Width(swPRCellText(sess)))
 	}
 	if w == 0 {
 		return 0
@@ -1993,7 +2037,7 @@ func (m swModel) View() string {
 		}
 		prCell := ""
 		if prW > 0 {
-			prCell = " " + swCell(swPRText(sess), prW-1, swPRStyle, false)
+			prCell = " " + swPRCell(sess, prW-1)
 		}
 		// The account badge follows the PR: one more thing that says which
 		// session this is, drawn like the head's (accountBadge) less its

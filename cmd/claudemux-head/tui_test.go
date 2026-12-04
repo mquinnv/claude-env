@@ -2509,6 +2509,74 @@ func pollPrompt(m model, prompt string, now time.Time) (model, tea.Cmd) {
 	return next.(model), cmd
 }
 
+// pollSkill delivers one assistant turn calling the Skill tool, as the
+// transcript records Claude running a skill.
+func pollSkill(m model, id, skill string, sidechain bool, now time.Time) (model, tea.Cmd) {
+	msg := dataMsg{time: now, rateLimitErr: errors.New("no rate limits in this test")}
+	msg.newEvents = []Event{{
+		Type:        "assistant",
+		IsSidechain: sidechain,
+		Timestamp:   now.Format(time.RFC3339),
+		ToolUses:    []ToolUse{{ID: id, Name: "Skill", Input: map[string]interface{}{"skill": skill}}},
+	}}
+	next, cmd := m.Update(msg)
+	return next.(model), cmd
+}
+
+// Asking for the wrap-up in prose ("let's /done this") types no bare command,
+// so the typed check cannot arm; the Skill call Claude makes in answer is the
+// wrap-up starting, and arms the watch the same way.
+func TestTeardownAutoArmsFromWrapUpSkill(t *testing.T) {
+	now := time.Now()
+	m := teardownTestModel()
+	m, _ = pollPrompt(m, "looks right, let's /done this", now)
+	if m.teardown != teardownIdle {
+		t.Fatalf("prose prompt armed the teardown: phase = %v", m.teardown)
+	}
+
+	other, _ := pollSkill(m, "toolu_other", "superpowers:brainstorming", false, now.Add(time.Second))
+	if other.teardown != teardownIdle {
+		t.Errorf("an unrelated skill armed the teardown: phase = %v", other.teardown)
+	}
+
+	sub, _ := pollSkill(m, "toolu_sub", "team-core:done", true, now.Add(time.Second))
+	if sub.teardown != teardownIdle {
+		t.Errorf("a subagent's wrap-up skill armed the teardown: phase = %v", sub.teardown)
+	}
+
+	armed, _ := pollSkill(m, "toolu_done", "team-core:done", false, now.Add(time.Second))
+	if armed.teardown != teardownSent || !armed.teardownAuto {
+		t.Fatalf("phase = %v auto = %v, want an auto-armed teardownSent", armed.teardown, armed.teardownAuto)
+	}
+
+	// The same Skill call is still the newest one after esc: no edge, no re-arm.
+	next, _ := armed.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	cancelled := next.(model)
+	if cancelled.teardown != teardownIdle {
+		t.Fatalf("esc left phase = %v", cancelled.teardown)
+	}
+	again, _ := pollPrompt(cancelled, "", now.Add(5*time.Second))
+	if again.teardown != teardownIdle {
+		t.Errorf("phase = %v after cancel; a stale Skill call re-armed the teardown", again.teardown)
+	}
+}
+
+func TestLastWrapUpSkill(t *testing.T) {
+	skill := func(id, name string) Event {
+		return Event{Type: "assistant", ToolUses: []ToolUse{{ID: id, Name: "Skill", Input: map[string]interface{}{"skill": name}}}}
+	}
+	events := []Event{skill("a", "done"), skill("b", "team-core:done"), skill("c", "done-something")}
+	if got := lastWrapUpSkill(events, "/done"); got != "b" {
+		t.Errorf("lastWrapUpSkill = %q, want b (newest match; done-something is another command)", got)
+	}
+	if got := lastWrapUpSkill(events, ""); got != "" {
+		t.Errorf("lastWrapUpSkill with no command = %q, want empty", got)
+	}
+	if got := lastWrapUpSkill(events, "make clean"); got != "" {
+		t.Errorf("lastWrapUpSkill with a non-slash command = %q, want empty", got)
+	}
+}
+
 // A wrap-up command typed into the claude pane by hand arms the watch by
 // itself. Claude Code canonicalizes slash commands, so the transcript may
 // record any of these spellings for the same `/done`.
@@ -2823,7 +2891,7 @@ func TestTeardownAutoArmsOutsideWorktree(t *testing.T) {
 	m.sessionCwd = "/tmp/plain-project"
 	prev := m.lastTyped
 	m.lastTyped = "/done"
-	m.autoArmTeardown(prev, time.Now())
+	m.autoArmTeardown(prev, m.lastWrapSkill, time.Now())
 	if m.teardown != teardownSent {
 		t.Fatalf("teardown = %v, want teardownSent (auto-arm must no longer decline non-worktree sessions)", m.teardown)
 	}
@@ -3080,7 +3148,7 @@ func TestTeardownProbeMsgAutoNonWorktree(t *testing.T) {
 		m.sessionCwd = "/tmp/plain-project"
 		prev := m.lastTyped
 		m.lastTyped = "/done"
-		m.autoArmTeardown(prev, time.Now())
+		m.autoArmTeardown(prev, m.lastWrapSkill, time.Now())
 		m.teardownSubmitted = true
 		m.state = State{Kind: StateIdle, Since: time.Now()}
 		return m
@@ -3120,7 +3188,7 @@ func TestTeardownProbeMsgIgnoresWrongMode(t *testing.T) {
 		m.sessionCwd = "/tmp/plain-project"
 		prev := m.lastTyped
 		m.lastTyped = "/done"
-		m.autoArmTeardown(prev, time.Now())
+		m.autoArmTeardown(prev, m.lastWrapSkill, time.Now())
 		m.teardownSubmitted = true
 		m.state = State{Kind: StateIdle, Since: time.Now()}
 		return m

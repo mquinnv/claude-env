@@ -393,6 +393,42 @@ func teardownCommandTyped(prompt, command string) bool {
 	return teardownCommandSegment(prompt) == want
 }
 
+// lastWrapUpSkill returns the tool_use id of the newest main-chain Skill call
+// whose skill is command (compared by last segment, so "team-core:done"
+// matches "/done"), or "" when there is none. A subagent's Skill call
+// (sidechain) is not this session wrapping up and never counts.
+//
+// The id rather than a bool so the caller can see the edge: a second wrap-up
+// later in the same session is a new id, while the one already seen stays the
+// same value across polls.
+func lastWrapUpSkill(events []Event, command string) string {
+	command = strings.TrimSpace(command)
+	if !strings.HasPrefix(command, "/") {
+		return ""
+	}
+	want := teardownCommandSegment(command)
+	if want == "" {
+		return ""
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
+		if e.Type != "assistant" || e.IsSidechain {
+			continue
+		}
+		for j := len(e.ToolUses) - 1; j >= 0; j-- {
+			tu := e.ToolUses[j]
+			if tu.Name != "Skill" || tu.ID == "" {
+				continue
+			}
+			name, _ := tu.Input["skill"].(string)
+			if name = strings.TrimSpace(name); name != "" && teardownCommandSegment(name) == want {
+				return tu.ID
+			}
+		}
+	}
+	return ""
+}
+
 // teardownChip renders the status-line chip for a teardown, or "" when there
 // is nothing to show.
 //

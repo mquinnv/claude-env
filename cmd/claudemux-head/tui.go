@@ -284,6 +284,10 @@ type model struct {
 	// lastTypedPeer marks lastTyped as a peer session's message rather than
 	// something typed into this pane.
 	lastTypedPeer bool
+	// lastWrapSkill is the tool_use id of the newest main-chain Skill call
+	// that runs the wrap-up command — see lastWrapUpSkill. A second arming
+	// signal beside lastTyped, read on its edge the same way.
+	lastWrapSkill string
 	// turnStays is whether the current turn asked the conductor to leave
 	// the human here (a #stay prompt, a "Chat about this" answer or a `!`
 	// command) — see turnStays in staymark.go. Published with the state.
@@ -741,6 +745,7 @@ func (m *model) recomputeFromEvents(now time.Time) {
 	}
 	m.lastPrompt = lastUserPrompt(m.allEvents)
 	m.lastTyped, m.lastTypedPeer = lastTypedPrompt(m.allEvents)
+	m.lastWrapSkill = lastWrapUpSkill(m.allEvents, m.teardownCmdText)
 	m.turnStays = turnStays(m.allEvents)
 	if m.reader != nil {
 		m.firstPrompt = m.reader.FirstPrompt()
@@ -1857,9 +1862,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// prompt the old reader never delivered, and a wrap-up in it must
 			// still arm just as a post-ready prompt must still disarm.
 			if transcriptSessionID(msg.activeJSONL) == m.sessionID {
-				prevTyped := m.lastTyped
+				prevTyped, prevSkill := m.lastTyped, m.lastWrapSkill
 				m.moveSession(msg.activeJSONL, msg.time)
-				m.autoArmTeardown(prevTyped, msg.time)
+				m.autoArmTeardown(prevTyped, prevSkill, msg.time)
 				if m.teardown == teardownReady && m.lastTyped != prevTyped &&
 					!m.typedTeardownCommand() {
 					m = m.reopenTeardownGate(msg.time)
@@ -1895,7 +1900,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		prevKind := m.state.Kind
 		// Captured before the recompute so the arming check below can see the
 		// EDGE rather than the value — see autoArmTeardown.
-		prevTyped := m.lastTyped
+		prevTyped, prevSkill := m.lastTyped, m.lastWrapSkill
 		m.recomputeFromEvents(msg.time)
 		pubCmd := m.maybePublishState(msg.time)
 		infoCmds := m.maybePublishInfo()
@@ -1904,7 +1909,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		deferCmd := m.watchDefer(msg.time, msg.deferMarkOK)
 		allPub := tea.Batch(append(infoCmds, pubCmd, deferCmd, startCreditRefresh(m.rateOK, m.rateLimits, m.modelWindows, &m.creditsLoading, m.creditCheckedAt, msg.time, m.claudeConfigDir))...)
 		m.lastUpdate = msg.time
-		m.autoArmTeardown(prevTyped, msg.time)
+		m.autoArmTeardown(prevTyped, prevSkill, msg.time)
 		// A ready gate is evidence gathered at the moment it opened, not a
 		// standing guarantee: if the session keeps going after that (a new
 		// prompt lands that is not the wrap-up itself), the evidence may be
@@ -3425,22 +3430,27 @@ func (m model) fireClaudeRestart(resumeID string) (model, tea.Cmd) {
 // a clean, pushed tree — before offering the kill; a dirty reading blocks and
 // keeps polling rather than declining to arm. `x` is unchanged for everything
 // else.
-func (m *model) autoArmTeardown(prevTyped string, now time.Time) {
+//
+// The wrap-up also arms when Claude runs it as a skill (prevSkill is
+// lastWrapSkill before the recompute, read on its edge like prevTyped). A
+// user who asks for it in prose ("ok, let's /done this") never types the bare
+// command, so the typed check above cannot see it; the Skill call that prose
+// produces is the same act, recorded by the harness rather than the user.
+func (m *model) autoArmTeardown(prevTyped, prevSkill string, now time.Time) {
 	if m.teardown != teardownIdle {
 		return
 	}
 	if m.selfPane == "" {
 		return // not in tmux: nothing to kill, same as teardownKey
 	}
-	if m.lastTyped == prevTyped {
-		return
-	}
-	if !m.typedTeardownCommand() {
+	typed := m.lastTyped != prevTyped && m.typedTeardownCommand()
+	skill := m.lastWrapSkill != prevSkill && m.lastWrapSkill != ""
+	if !typed && !skill {
 		return
 	}
 	m.captureTeardownTarget()
-	teardownLogf("auto-arm prompt=%q worktree=%v cwd=%s",
-		m.lastTyped, m.teardownInWorktree, m.teardownWorkDir)
+	teardownLogf("auto-arm prompt=%q skill=%v worktree=%v cwd=%s",
+		m.lastTyped, skill && !typed, m.teardownInWorktree, m.teardownWorkDir)
 	m.teardown = teardownSent
 	m.teardownAt = now
 	m.teardownPrompt = m.lastTyped

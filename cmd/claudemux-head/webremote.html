@@ -121,6 +121,40 @@ main {
 }
 .opt .keynum { flex: none; }
 
+/* ---------- context excerpt (above the focus) ---------- */
+.context { margin: 0 14px 10px; }
+.ctx-toggle {
+  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+  padding: 8px 10px; border-radius: 10px; background: var(--panel2);
+  font-size: 13px; font-weight: 650; color: var(--dim);
+}
+.ctx-toggle .ctx-caret { color: var(--faint); transition: transform .15s; }
+.context.open .ctx-toggle .ctx-caret { transform: rotate(90deg); }
+.ctx-toggle .ctx-q { color: var(--accent); }
+.ctx-body {
+  display: none; margin-top: 6px; padding: 6px 2px;
+  max-height: 45vh; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+}
+.context.open .ctx-body { display: block; }
+.ctx-trunc { color: var(--faint); font-size: 12px; font-style: italic; margin: 2px 0 8px; }
+.ctx-item { margin: 0 0 8px; font-size: 14px; line-height: 1.4; word-break: break-word; }
+.ctx-who { display: block; font-size: 11px; font-weight: 700; color: var(--faint); text-transform: uppercase; letter-spacing: .06em; font-style: normal; }
+.ctx-prompt, .ctx-queued { color: var(--dim); font-style: italic; white-space: pre-wrap; padding-left: 10px; border-left: 3px solid var(--line); }
+.ctx-queued { border-left-color: var(--accent); }
+.ctx-text { white-space: pre-wrap; }
+.ctx-code {
+  display: block; margin: 4px 0; padding: 6px 8px; border-radius: 8px; background: var(--panel2);
+  font-size: 12px; line-height: 1.35; white-space: pre-wrap; overflow-x: auto;
+}
+.ctx-tool {
+  display: flex; gap: 8px; align-items: baseline; max-width: 100%; margin: 0 0 6px;
+  padding: 4px 9px; border-radius: 8px; background: var(--chip); border: 1px solid var(--chip-line);
+  font-size: 12px; white-space: nowrap; overflow: hidden;
+}
+.ctx-tool b { flex: none; }
+.ctx-tool .ctx-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+
 .screen-card { margin-top: 18px; background: var(--panel2); }
 .screen-bar {
   display: flex; align-items: center; justify-content: space-between;
@@ -382,6 +416,8 @@ textarea:focus { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)
   .focus-text { font-size: 17px; }
   .focus.permit .focus-text, .focus.plan .focus-text { font-size: 14px; }
   .opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+  /* The excerpt is always open here (renderContext adds no toggle row). */
+  .ctx-body { margin-top: 0; }
   /* A long unbroken label (a path) must wrap inside its cell, not spill. */
   .opt { min-width: 0; }
   .opt > span:last-child { min-width: 0; overflow-wrap: anywhere; }
@@ -512,6 +548,7 @@ const S = {
   sending: false,     // a typed message is in flight
   setupError: hashTokenError,
   screenTall: false,
+  contextOpen: { name: null, open: false }, // phone: the Context row's state, per session on screen
 };
 
 // ---------- API ----------
@@ -1016,12 +1053,135 @@ function makeScreenCard() {
 
 const FOCUS_LABEL = { ask: 'Question', permit: 'Permission', plan: 'Plan ready', dialog: 'Dialog open', message: 'Claude said' };
 
+// The context excerpt (what happened since your last prompt) is kept across
+// polls like the screen card: rebuilt only when its payload changes, so a
+// scroll in it survives. A finger or wheel on it holds re-renders the same
+// way (screenActivity). scroll is where to put it once it's back in the page.
+const CTX = { node: null, body: null, name: null, sig: null, scroll: null };
+
+// ctxTextItem renders Claude's text, with ``` fenced parts in mono blocks.
+function ctxTextItem(text) {
+  const wrap = el('div', 'ctx-item ctx-text');
+  const parts = text.split('```');
+  parts.forEach((part, i) => {
+    if (i % 2 === 0) {
+      // Prose: the newlines next to a fence are the block's own edges.
+      if (i > 0) part = part.replace(/^\n+/, '');
+      if (i < parts.length - 1) part = part.replace(/\n+$/, '');
+      if (part) wrap.append(document.createTextNode(part));
+      return;
+    }
+    // A fence: drop its info string (```go) and the trailing newline.
+    const nl = part.indexOf('\n');
+    let code = nl >= 0 && !/\s/.test(part.slice(0, nl).trim()) ? part.slice(nl + 1) : part;
+    code = code.replace(/\n$/, '');
+    wrap.append(el('code', 'ctx-code mono', code));
+  });
+  return wrap;
+}
+
+function ctxYouItem(cls, who, text) {
+  const it = el('div', 'ctx-item ' + cls);
+  it.append(el('span', 'ctx-who', who), document.createTextNode(text));
+  return it;
+}
+
+// renderContext returns the .context block for the session on screen, or
+// null when there's nothing to show. The same node comes back while the
+// payload is unchanged; ctxSettle puts its scroll back after the swap.
+function renderContext(ds, d) {
+  if (S.contextOpen.name !== ds.name) S.contextOpen = { name: ds.name, open: false };
+  const cx = d && d.context;
+  const items = cx && cx.items ? cx.items.slice() : [];
+  // Without a dialog the focus card already shows Claude's last message
+  // (tail-capped, so also when the item merely ends with it).
+  let dropped = false;
+  const fc = d && d.focus;
+  if (fc && fc.kind === 'message' && fc.text) {
+    const f = fc.text.trim();
+    for (let j = items.length - 1; j >= 0; j--) {
+      if (items[j].kind !== 'text') continue;
+      const a = (items[j].text || '').trim();
+      if (f && (a === f || a.endsWith(f))) { items.splice(j, 1); dropped = true; }
+      break;
+    }
+  }
+  if (!items.length) { CTX.node = CTX.body = CTX.sig = CTX.name = null; CTX.scroll = null; return null; }
+
+  // Where the old block was scrolled, if it's still on the page.
+  const live = CTX.body && CTX.body.isConnected && CTX.name === ds.name;
+  const top = live ? CTX.body.scrollTop : 0;
+  const atBottom = !live || CTX.body.scrollTop + CTX.body.clientHeight >= CTX.body.scrollHeight - 8;
+
+  const wide = WIDE.matches;
+  const sig = JSON.stringify([ds.name, cx, dropped, wide]);
+  if (CTX.node && CTX.sig === sig) {
+    CTX.scroll = live ? top : 'bottom';
+    return CTX.node;
+  }
+
+  const node = el('div', 'context');
+  const body = el('div', 'ctx-body');
+  if (cx.truncated) body.append(el('div', 'ctx-trunc', 'Earlier activity not shown'));
+  let steps = 0, queued = 0;
+  items.forEach(it => {
+    const text = it.text || '';
+    if (it.kind === 'queued') { queued++; body.append(ctxYouItem('ctx-queued', 'You · queued', text)); return; }
+    steps++;
+    if (it.kind === 'prompt') body.append(ctxYouItem('ctx-prompt', 'You', text));
+    else if (it.kind === 'tool') {
+      const chip = el('div', 'ctx-tool');
+      chip.append(el('b', null, it.tool || 'Tool'));
+      if (text) { const l = el('span', 'ctx-label mono', text); l.title = text; chip.append(l); }
+      body.append(chip);
+    } else body.append(ctxTextItem(text));
+  });
+  // Phone: a collapsed row that opens on tap. Wide: always open, no row.
+  if (wide) node.classList.add('open');
+  else {
+    const tog = el('button', 'ctx-toggle');
+    tog.append(el('span', 'ctx-caret', '▸'), el('span', null, 'Context · ' + steps + (steps === 1 ? ' step' : ' steps')));
+    if (queued) tog.append(el('span', 'ctx-q', '· ' + queued + ' queued'));
+    tog.onclick = () => {
+      const open = !node.classList.contains('open');
+      node.classList.toggle('open', open);
+      S.contextOpen = { name: ds.name, open };
+      if (open) body.scrollTop = body.scrollHeight;
+    };
+    node.classList.toggle('open', S.contextOpen.open);
+    node.append(tog);
+  }
+  body.addEventListener('touchstart', () => { SCR.touching = true; screenActivity(800); }, { passive: true });
+  const up = () => { SCR.touching = false; screenActivity(800); };
+  body.addEventListener('touchend', up, { passive: true });
+  body.addEventListener('touchcancel', up, { passive: true });
+  body.addEventListener('scroll', () => screenActivity(600), { passive: true });
+  body.addEventListener('wheel', () => screenActivity(600), { passive: true });
+  node.append(body);
+  // New items follow the bottom unless you had scrolled up.
+  CTX.scroll = live && !atBottom ? top : 'bottom';
+  CTX.node = node; CTX.body = body; CTX.name = ds.name; CTX.sig = sig;
+  return node;
+}
+
+// ctxSettle restores the excerpt's scroll once it is back in the page
+// (moving a node between parents can reset it).
+function ctxSettle() {
+  if (!CTX.body || !CTX.body.isConnected || CTX.scroll == null) return;
+  const b = CTX.body;
+  b.scrollTop = CTX.scroll === 'bottom' ? b.scrollHeight : CTX.scroll;
+  CTX.scroll = null;
+}
+
 function renderDetail() {
   const s = byName(S.current);
   if (!s) { renderEmpty(); return; }
   // Hold the whole re-render while the screen is being scrolled: it is
   // replayed once the finger lifts and momentum settles.
-  if (SCR.card && SCR.card.isConnected && SCR.name === s.name && screenBusy()) { SCR.pending = true; return; }
+  // The context excerpt's scroll holds re-renders the same way.
+  const scrolling = (SCR.card && SCR.card.isConnected && SCR.name === s.name) ||
+    (CTX.body && CTX.body.isConnected && CTX.name === s.name);
+  if (scrolling && screenBusy()) { SCR.pending = true; return; }
   SCR.pending = false;
   const d = S.detail && S.detail.session.name === s.name ? S.detail : null;
   const ds = d ? d.session : s;
@@ -1051,6 +1211,10 @@ function renderDetail() {
   head.append(t);
   head.append(el('span', 'pill ' + stateClass(ds), stateText(ds)));
   card.append(head);
+
+  // Why it's asking: what happened since your last prompt.
+  const cxNode = renderContext(ds, d);
+  if (cxNode) card.append(cxNode);
 
   // What it wants from you, first: the open question, or its last message.
   const fc = d && d.focus;
@@ -1203,6 +1367,7 @@ function renderDetail() {
   // above it, then hold the window where it was.
   Array.from(main.childNodes).forEach(n => { if (n !== keep) n.remove(); });
   main.insertBefore(m, keep);
+  ctxSettle();
   if (window.scrollY !== winY) window.scrollTo(0, winY);
 
   renderComposer(ds);

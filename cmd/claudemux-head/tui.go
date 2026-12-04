@@ -194,12 +194,13 @@ type model struct {
 	// nothing.
 	publishedPR string
 
-	// prStatus is the last status fetched for the PR named by prStatusKey
-	// ("owner/repo#N", see prstatus.go). The chip uses it only while that key
-	// is still the session's PR, so a session that moves to a second PR never
-	// shows the first one's status against the new number.
-	prStatus    PRStatus
-	prStatusKey string
+	// prStatuses is the last status fetched for each linked PR, keyed
+	// "owner/repo#N" (see prstatus.go). Its HeadRef decides which linked PR
+	// the session owns (currentPR); the owned PR's entry colours the chip, and
+	// is looked up by that PR's own key, so a session that moves to a second
+	// PR never shows the first one's status against the new number. Replaced,
+	// never written into (withPRStatus).
+	prStatuses map[string]PRStatus
 
 	// sessionCwd is the latest cwd the *main* session recorded in its
 	// transcript (last non-sidechain entry's cwd), recomputed from the event
@@ -1080,8 +1081,9 @@ func (m model) Init() tea.Cmd {
 	// any of them knows whether it can render a meter line at all.
 	cmds := []tea.Cmd{m.pollData(), m.tick(), usageCmd(m.usageCachePath, m.claudeConfigDir, m.usageMaySpawn(time.Now())), prStatusTickCmd()}
 	// The PR status loop, like the usage loop, reschedules itself (prTickMsg);
-	// a transcript that already links a PR gets its status now, not a tick in.
-	if c := prStatusCmd(m.currentPR()); c != nil {
+	// a transcript that already links a PR gets its status (and head branch,
+	// which decides ownership) now, not a tick in.
+	if c := m.prStatusCmds(); c != nil {
 		cmds = append(cmds, c)
 	}
 	// The project color is static for the life of a session, so it is published
@@ -2158,10 +2160,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case prTickMsg:
 		// A file read most ticks; sharedPRStatus decides when gh runs.
-		return m, tea.Batch(prStatusCmd(m.currentPR()), prStatusTickCmd())
+		// A newly linked PR waits at most one tick for the head-branch lookup
+		// that decides whether it is the session's.
+		return m, tea.Batch(m.prStatusCmds(), prStatusTickCmd())
 
 	case prStatusMsg:
-		m.prStatus, m.prStatusKey = msg.status, msg.key
+		m.prStatuses = m.withPRStatus(msg.key, msg.status)
 		return m, nil
 
 	case usageTickMsg:

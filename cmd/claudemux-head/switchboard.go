@@ -85,9 +85,9 @@ type swSession struct {
 	// is swArrangeFamilies' call, not the parser's.
 	Parent        string
 	ParentCreated int64
-	// PRRepo / PRNumber are the session's active pull request
-	// (@claudemux_pr), PRNumber 0 when it has linked none or the head
-	// predates the option.
+	// PRRepo / PRNumber are the session's own pull request (@claudemux_pr:
+	// a linked PR whose head branch is the session's branch), PRNumber 0 when
+	// it owns none or the head predates the option.
 	PRRepo   string
 	PRNumber int
 	// PRStatus / PRStatusKnown are that PR's status as the heads' shared

@@ -138,7 +138,8 @@ type Event struct {
 	// otherwise pin the head to a transcript nobody writes to again.
 	ContinuedIn string
 	// PR is the pull request a `pr-link` record names (Claude Code writes one
-	// when the session opens or links a PR); zero on every other record.
+	// when a gh command prints a PR URL: a link, not ownership; see PRLink);
+	// zero on every other record.
 	PR          PRLink
 	IsSidechain bool // true for subagent (Task) entries — excluded from the worktree chip
 	// IsCompactSummary marks the `user` record a compaction writes to carry
@@ -166,9 +167,9 @@ type EventReader struct {
 	offset      int64
 	seeded      []Event
 	seedErr     error
-	firstPrompt string // genuine first user prompt of the session, captured before ring truncation
-	firstReply  string // the main chain's first assistant text after firstPrompt, captured the same way
-	pr          PRLink // the newest pr-link record seen, captured before ring truncation
+	firstPrompt string   // genuine first user prompt of the session, captured before ring truncation
+	firstReply  string   // the main chain's first assistant text after firstPrompt, captured the same way
+	prs         []PRLink // distinct pr-link PRs seen, oldest first, captured before ring truncation
 }
 
 func newEventReader(path string) *EventReader {
@@ -210,7 +211,7 @@ func (r *EventReader) SeedFromEnd(maxEvents int) {
 	// first prompt needs an oldest-first scan, which firstUserPrompt does.
 	r.firstPrompt = firstUserPrompt(events)
 	r.firstReply = firstAssistantReply(events, r.firstPrompt)
-	r.pr = lastPRLink(events, r.pr)
+	r.prs = addPRLinks(events, r.prs)
 	if len(events) > maxEvents {
 		events = events[len(events)-maxEvents:]
 	}
@@ -226,12 +227,13 @@ func (r *EventReader) FirstPrompt() string {
 	return r.firstPrompt
 }
 
-// PR returns the pull request the session most recently linked, zero when it
-// has linked none. Like FirstPrompt it is taken from the full parse at seed
-// time and kept current on every Tail, so a PR opened early in a long session
-// survives the ring dropping the record that named it.
-func (r *EventReader) PR() PRLink {
-	return r.pr
+// PRs returns the distinct pull requests the session has linked, oldest first
+// (see addPRLinks); which of them, if any, it owns is ownedPR's call. Like
+// FirstPrompt they are taken from the full parse at seed time and kept current
+// on every Tail, so a PR opened early in a long session survives the ring
+// dropping the record that named it.
+func (r *EventReader) PRs() []PRLink {
+	return r.prs
 }
 
 // FirstReply returns the assistant's first text reply to FirstPrompt.
@@ -318,7 +320,7 @@ func (r *EventReader) Tail() ([]Event, error) {
 	events := parseLines(consume, false)
 	r.upgradeFirstPrompt(events)
 	r.captureFirstReply(events)
-	r.pr = lastPRLink(events, r.pr)
+	r.prs = addPRLinks(events, r.prs)
 	return events, nil
 }
 

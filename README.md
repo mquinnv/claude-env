@@ -640,10 +640,15 @@ or whose PR number matches (`412` or `#412` exactly, `#41` as a prefix; a bare
 `Enter` jumps to the selected one, and `Esc` puts the cursor back where it was.
 The conductor holds off while the prompt is open.
 
-A session that has opened or linked a pull request shows its number (`#123`)
-right after its name. The head reads it from the `pr-link` record Claude Code
-writes to the transcript, keeps the newest one, and publishes it as
-`@claudemux_pr`. The web status page links it to GitHub.
+A session that owns a pull request shows its number (`#123`) right after its
+name. The head collects the PRs named by the `pr-link` records Claude Code
+writes to the transcript, but Claude Code writes one for any PR a `gh` command
+in the session prints the URL of (`gh pr edit` on someone else's PR included),
+so a link alone is not ownership: the head asks `gh` for each linked PR's head
+branch and shows the newest PR whose head branch is the branch the session is
+on. A coordinator on the default branch that only labelled or queued a PR
+shows nothing. The PR is published as `@claudemux_pr`; the web status page
+links it to GitHub.
 
 A fleet longer than the pane scrolls: the list follows the selection, and a
 `↑ N more · ↓ N more` line says how many sessions are off screen in each

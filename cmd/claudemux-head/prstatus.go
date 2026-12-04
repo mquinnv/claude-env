@@ -16,9 +16,11 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// The head shows the session's active PR (the newest `pr-link` record, see
-// prlink.go) as a chip on its state line: the number tinted by the PR's state,
-// then a glyph for its checks. The transcript only says WHICH PR; its status
+// The head shows the session's own PR (the newest linked PR whose head branch
+// is the session's branch, see ownedPR in prlink.go) as a chip on its state
+// line: the number tinted by the PR's state, then a glyph for its checks. The
+// same fetch supplies the head branch that decides ownership, which is why
+// every linked PR is fetched once. The transcript only says WHICH PR; its status
 // comes from `gh pr view`, which is a GitHub API call, so it is shared the way
 // gitstatuscache.go shares `git status`: the first head to need an answer runs
 // gh and writes snapshotDir()/pr-<hash>.json, and every other head showing the
@@ -42,7 +44,7 @@ const (
 // prStatusFormatVersion is folded into the cache key; bump it when the gh
 // fields or PRStatus's shape change, so old and new heads in a rollout never
 // read each other's entries.
-const prStatusFormatVersion = "1"
+const prStatusFormatVersion = "2"
 
 // Check rollups, worst first.
 const (
@@ -62,6 +64,9 @@ type PRStatus struct {
 	Review    string    `json:"review,omitempty"`    // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, ""
 	Mergeable string    `json:"mergeable,omitempty"` // MERGEABLE, CONFLICTING, UNKNOWN
 	Checks    string    `json:"checks,omitempty"`    // prChecks*
+	// HeadRef is the PR's head branch. It is not rendered: ownedPR compares
+	// it with the session's branch to decide whether the PR is the session's.
+	HeadRef string `json:"headRef,omitempty"`
 }
 
 func (s PRStatus) ttl() time.Duration {
@@ -92,6 +97,7 @@ type ghPRJSON struct {
 	IsDraft           bool   `json:"isDraft"`
 	ReviewDecision    string `json:"reviewDecision"`
 	Mergeable         string `json:"mergeable"`
+	HeadRefName       string `json:"headRefName"`
 	StatusCheckRollup []struct {
 		// CheckRun
 		Status     string `json:"status"`
@@ -101,7 +107,7 @@ type ghPRJSON struct {
 	} `json:"statusCheckRollup"`
 }
 
-const ghPRFields = "state,isDraft,reviewDecision,mergeable,statusCheckRollup"
+const ghPRFields = "state,isDraft,reviewDecision,mergeable,statusCheckRollup,headRefName"
 
 // parseGHPR turns gh's JSON into a PRStatus, rolling the checks up to the
 // worst one: any failure fails, else anything unfinished is pending.
@@ -110,7 +116,7 @@ func parseGHPR(data []byte, at time.Time) (PRStatus, bool) {
 	if err := json.Unmarshal(data, &raw); err != nil || raw.State == "" {
 		return PRStatus{}, false
 	}
-	s := PRStatus{At: at, State: raw.State, Draft: raw.IsDraft, Review: raw.ReviewDecision, Mergeable: raw.Mergeable}
+	s := PRStatus{At: at, State: raw.State, Draft: raw.IsDraft, Review: raw.ReviewDecision, Mergeable: raw.Mergeable, HeadRef: raw.HeadRefName}
 	for _, c := range raw.StatusCheckRollup {
 		v := checkVerdict(c.Status, c.Conclusion, c.State)
 		if prChecksRank(v) > prChecksRank(s.Checks) {
@@ -337,19 +343,76 @@ func prStateStyle(word string) lipgloss.Style {
 	return prOpenStyle
 }
 
-// currentPR is the PR the session most recently linked, zero for none.
-func (m model) currentPR() PRLink {
+// linkedPRs is every PR the session has linked, oldest first.
+func (m model) linkedPRs() []PRLink {
 	if m.reader == nil {
-		return PRLink{}
+		return nil
 	}
-	return m.reader.PR()
+	return m.reader.PRs()
 }
 
-// prChipText is the head's PR chip for the session's current PR.
+// prHeads is the head branch of every linked PR a fetch has answered for.
+func (m model) prHeads() map[string]string {
+	heads := make(map[string]string, len(m.prStatuses))
+	for k, s := range m.prStatuses {
+		if s.HeadRef != "" {
+			heads[k] = s.HeadRef
+		}
+	}
+	return heads
+}
+
+// currentPR is the session's own PR: the newest linked PR whose head branch
+// is the branch the session is on (ownedPR), zero for none.
+func (m model) currentPR() PRLink {
+	return ownedPR(m.linkedPRs(), m.prHeads(), m.sessionBranch)
+}
+
+// prStatusCmds keeps the PR statuses current: the owned PR's, so its chip
+// stays live, and every linked PR whose head branch is still unknown, so
+// ownership can be decided. A PR known to belong to another branch is never
+// asked about again while the session stays off that branch.
+func (m model) prStatusCmds() tea.Cmd {
+	links := m.linkedPRs()
+	if len(links) == 0 {
+		return nil
+	}
+	var cmds []tea.Cmd
+	if c := prStatusCmd(m.currentPR()); c != nil {
+		cmds = append(cmds, c)
+	}
+	for _, pr := range unresolvedPRs(links, m.prHeads()) {
+		if c := prStatusCmd(pr); c != nil {
+			cmds = append(cmds, c)
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+// withPRStatus records a fetched status, dropping entries for PRs the session
+// no longer links (it moved to another transcript, or the cap pushed them out).
+// It returns a fresh map rather than writing into one a copy of the model may
+// share.
+func (m model) withPRStatus(key string, s PRStatus) map[string]PRStatus {
+	links := m.linkedPRs()
+	out := make(map[string]PRStatus, len(links))
+	for _, l := range links {
+		k := prKey(l)
+		if old, ok := m.prStatuses[k]; ok {
+			out[k] = old
+		}
+		if k == key {
+			out[k] = s
+		}
+	}
+	return out
+}
+
+// prChipText is the head's PR chip for the session's own PR.
 func (m model) prChipText() string {
 	pr := m.currentPR()
-	key := prKey(pr)
-	return prChip(pr, m.prStatus, key != "" && key == m.prStatusKey)
+	s, known := m.prStatuses[prKey(pr)]
+	return prChip(pr, s, known)
 }
 
 // prStatusCmd fetches (or reads) the status of pr; nil when there is no PR.
